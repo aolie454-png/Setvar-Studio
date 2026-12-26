@@ -1,0 +1,8 @@
+/target
+*.log
+/screens
+/dist
+*.tmp
+/gen
+*.zip
+验收记录.md

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Setvar Studio</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand" title="Setvar Studio" data-i="bus"></div>
+      <button id="readDuty" data-i="sync" title="读取 openOMSI 当前所选车辆、涂装与 Setvar">读取 openOMSI</button>
+      <div id="chooser">
+        <label class="select"
+          ><select id="maker" aria-label="厂商"></select
+          ><i data-i="down"></i
+        ></label>
+        <label class="select"
+          ><select id="model" aria-label="车型"></select
+          ><i data-i="down"></i
+        ></label>
+        <div class="paint">
+          <button id="prev" title="上一个涂装" data-i="left"></button
+          ><label class="select"
+            ><select id="paint" aria-label="涂装"></select
+            ><i data-i="down"></i></label
+          ><button id="next" title="下一个涂装" data-i="right"></button>
+        </div>
+      </div>
+      <button id="presets" data-i="preset">预设</button>
+      <button id="start" class="primary" data-i="check">配置车辆</button>
+    </header>
+    <main>
+      <section id="stage">
+        <div id="viewport"></div>
+        <div id="pins"></div>
+        <div class="caption">
+          <h1 id="name"></h1>
+          <div id="livery"></div>
+        </div>
+        <div class="tools">
+          <nav id="views">
+            <button class="active">车外</button><button>车尾</button><button>车顶</button><button>车内</button
+            ><button>驾驶位</button>
+          </nav>
+          <nav id="preview">
+            <button id="door" data-i="door" title="开关所有客门">车门</button
+            ><button id="lamp" data-i="light" title="示宽灯、近光灯与室内灯">车灯</button
+            ><button id="night" data-i="moon" title="切换昼夜">夜间</button>
+          </nav>
+        </div>
+        <div class="footer">
+          <span class="hint" id="hint" data-i="mouse">点击圆点选配　拖动旋转　滚轮缩放</span>
+          <nav>
+            <button id="focus" data-i="focus" class="active">自动聚焦</button
+            ><button id="dots" data-i="pin" class="active">显示圆点</button
+            ><button id="home" data-i="home">归位</button><button id="spin" data-i="rotate">旋转</button>
+          </nav>
+        </div>
+        <div id="loading">正在读取车辆…</div>
+        <div id="toast" hidden></div>
+      </section>
+      <aside>
+        <nav id="categories" aria-label="配置分类">
+          <button data-i="engine">引擎</button><button data-i="gear">变速箱</button>
+          <button data-i="fuel">燃料</button><button class="active" data-i="parts">配件</button>
+        </nav>
+        <div class="top">
+          <div class="heading">
+            <button id="back" data-i="left" title="返回列表 (Esc)" hidden>返回</button>
+            <h2 id="title">配件</h2>
+            <span id="count"></span><button id="info" data-i="info" title="车辆与发车信息"></button>
+          </div>
+          <div id="library">
+            <nav id="sides"><button class="active">外观</button><button>内饰</button></nav>
+            <label class="search"
+              ><i data-i="search"></i>
+              <input type="search" id="search" placeholder="搜索配件或变量名" autocomplete="off" />
+            </label>
+            <div class="checks">
+              <label><input type="checkbox" id="changed" />仅看已改</label>
+              <label id="allLabel"><input type="checkbox" id="all" />显示全部变量</label>
+            </div>
+          </div>
+          <div id="detail" hidden>
+            <label class="select" id="related" hidden
+              ><select id="nearby" aria-label="该位置的其他配置"></select
+              ><i data-i="down"></i
+            ></label>
+            <div class="part-head">
+              <h3 id="partName"></h3>
+              <button id="editVar" data-i="edit" title="编辑此变量的名称、说明与分类">编辑说明</button>
+            </div>
+            <div id="varName" class="code"></div>
+            <p id="varDesc" hidden></p>
+            <nav id="placement">
+              <button id="locate" data-i="focus">定位</button>
+              <button id="angle" data-i="rotate">换角度</button>
+              <div id="locations">
+                <button id="prevPart" data-i="left" aria-label="上一个位置"></button>
+                <span id="position"></span>
+                <button id="nextPart" data-i="right" aria-label="下一个位置"></button>
+              </div>
+            </nav>
+          </div>
+        </div>
+        <div id="items"></div>
+        <div id="editor" hidden></div>
+        <div class="bottom">
+          <button id="reset" data-i="undo">恢复涂装默认</button
+          ><button id="save" data-i="save">保存预设</button>
+        </div>
+      </aside>
+    </main>
+    <dialog id="dialog">
+      <form method="dialog" id="form">
+        <div class="heading">
+          <h2 id="dialogTitle"></h2>
+          <button type="button" data-i="close" id="close" aria-label="关闭"></button>
+        </div>
+        <div id="content"></div>
+        <p id="problem" role="alert"></p>
+        <div id="actions"></div>
+      </form>
+    </dialog>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
