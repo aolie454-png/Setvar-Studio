@@ -2,6 +2,8 @@
 
 [English](#english) | [中文](#中文)
 
+![Setvar Studio exterior overview with 3D Setvar pins](docs/images/01-exterior-overview.png)
+
 ---
 
 ## English
@@ -21,6 +23,16 @@ Built with Rust, Tauri v2 (WebView2), and Three.js. Frontend assets are bundled 
 - **Variable dictionary**: Manage readable names, descriptions, categories, exterior/interior placement, and option labels in a single JSON file (`%USERPROFILE%\.openomsi\setvar-dictionary.json`) or directly from the in-app editor.
 - **Non-destructive presets**: Saves presets under `%USERPROFILE%\.openomsi\setvar-presets\`, supports JSON import/export, and optionally writes a brand-new standalone `.cti` repaint without touching existing files.
 
+### Screenshots
+
+| Live Option Thumbnails & Auto-Focus | First-Person Interior View (`WASD` + Look) |
+| --- | --- |
+| ![Live 3D option thumbnails and variable dictionary description](docs/images/02-option-thumbnails.png) | ![First-person cabin interior view with interior pins](docs/images/03-interior-firstperson.png) |
+
+| Articulated Bus, Headlights & Night Mode |
+| --- |
+| ![Articulated bus with headlights, night mode, and script matrix](docs/images/04-articulated-night.png) |
+
 ### Requirements
 
 - Windows 10/11 (x64) with Microsoft Edge WebView2 Runtime
@@ -29,7 +41,7 @@ Built with Rust, Tauri v2 (WebView2), and Three.js. Frontend assets are bundled 
 
 ### Quick Start
 
-1. Download and extract the release archive, then run `setvar-studio.exe`.
+1. Download and extract the release archive, then run `setvar-studio.exe` (opens your last used vehicle, openOMSI's current selection, or a random playable bus on first launch).
 2. Select a manufacturer, model, and repaint in the top bar—or click **Read openOMSI** to load your current selection from openOMSI.
 3. Configure Engine, Transmission, Fuel, or click 3D pins under Accessories.
 4. Click **Configure Vehicle** in the top-right corner to apply the vehicle and Setvars to openOMSI.
@@ -134,6 +146,16 @@ The compiled executable is placed at `target\release\setvar-studio.exe`. Ignored
 - **单文件变量词典**：通过 `%USERPROFILE%\.openomsi\setvar-dictionary.json` 统一管理变量显示名、功能说明、分类、外观/内饰归属及选项名，也支持在软件内直接编辑。
 - **无损预设与涂装**：个人预设保存在 `%USERPROFILE%\.openomsi\setvar-presets\`，支持 JSON 导入/导出；也可在预设菜单中安全「另存为独立新涂装 `.cti`」（遇重名自动拦截，绝不覆盖原文件）。
 
+### 界面预览
+
+| 选项实时缩略图、自动聚焦与词典说明 | 车内第一人称视角（左键旋转 + `WASD` 移动） |
+| --- | --- |
+| ![选项实时缩略图与词典说明](docs/images/02-option-thumbnails.png) | ![车内第一人称视角与内饰圆点](docs/images/03-interior-firstperson.png) |
+
+| 铰接车拼接、车灯与夜间电显 |
+| --- |
+| ![铰接车夜间与车灯电显预览](docs/images/04-articulated-night.png) |
+
 ### 运行环境
 
 - Windows 10/11 (x64)，需系统自带 Microsoft Edge WebView2 Runtime
@@ -142,7 +164,7 @@ The compiled executable is placed at `target\release\setvar-studio.exe`. Ignored
 
 ### 快速开始
 
-1. 下载并解压发布包，运行 `setvar-studio.exe`。
+1. 下载并解压发布包，运行 `setvar-studio.exe`（启动时自动打开你上次查看的车辆或 openOMSI 当前选车，首次使用则随机载入一台可驾驶车辆）。
 2. 在顶栏选择厂商、车型与涂装，或直接点左上角 **读取 openOMSI** 载入当前选车。
 3. 切换引擎、变速箱、燃料，或在「配件」下点击车身圆点进行改装。
 4. 配好后点击右上角 **配置车辆**，即可同步到 openOMSI。

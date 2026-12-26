@@ -122,11 +122,19 @@ function chooseMaker(preferred) {
   );
   if (preferred) $('model').value = preferred;
 }
+function randomBus() {
+  const playable = fleet.filter((b) => b.driver && !/(^|[_/ -])(ai|ki)([_/ .-]|$)/i.test(b.file));
+  const pool = playable.length ? playable : fleet;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+function rememberBus(file, paintName) {
+  try {
+    if (file) localStorage.setItem('setvar_last_bus', file);
+    if (paintName != null) localStorage.setItem('setvar_last_paint', paintName);
+  } catch {}
+}
 function chooseBus(file, paintName, changes = {}) {
-  const b =
-    fleet.find((b) => norm(b.file) === norm(file)) ||
-    fleet.find((b) => b.file.includes('NPG_MAN_NLxx3/A21_2D.bus')) ||
-    fleet[0];
+  const b = (file && fleet.find((b) => norm(b.file) === norm(file))) || randomBus();
   $('maker').value = b.maker;
   chooseMaker(b.file);
   return load(paintName, changes);
@@ -205,6 +213,7 @@ async function load(preferred = '', changes = {}) {
     $('livery').textContent = paint.name || '默认涂装';
     $('maker').title = meta.bus.maker;
     $('model').title = meta.bus.file;
+    rememberBus(meta.bus.file, paint.name);
     await evaluate(true);
     if (token !== generation) return;
     busy();
@@ -262,6 +271,7 @@ async function repaint(name, changes = {}) {
   vars = fitVars(changes);
   $('paint').value = name;
   $('livery').textContent = name || '默认涂装';
+  rememberBus(meta.bus.file, name);
   clearFilters();
   await evaluate(true);
 }
@@ -1139,12 +1149,24 @@ async function start() {
   busy('正在扫描车辆…');
   fleet = await api('scan');
   opts($('maker'), [...new Set(fleet.map((b) => b.maker))]);
-  const useDuty = conf.companion && !conf.bus && fleet.some((b) => norm(b.file) === norm(duty.bus));
-  await chooseBus(
-    conf.bus || (useDuty ? duty.bus : 'Vehicles/NPG_MAN_NLxx3/A21_2D.bus'),
-    conf.paint || (useDuty ? duty.paint : conf.bus ? '' : 'MZK Gorzow #613'),
-    useDuty ? duty.setvars : {},
-  );
+  const hasBus = (f) => !!f && fleet.some((b) => norm(b.file) === norm(f));
+  let lastBus = '',
+    lastPaint = '';
+  try {
+    lastBus = localStorage.getItem('setvar_last_bus') || '';
+    lastPaint = localStorage.getItem('setvar_last_paint') || '';
+  } catch {}
+  if (conf.bus) {
+    await chooseBus(conf.bus, conf.paint || '', {});
+  } else if (conf.companion && hasBus(duty.bus)) {
+    await chooseBus(duty.bus, duty.paint || '', duty.setvars || {});
+  } else if (hasBus(lastBus)) {
+    await chooseBus(lastBus, lastPaint, {});
+  } else if (hasBus(duty.bus)) {
+    await chooseBus(duty.bus, duty.paint || '', duty.setvars || {});
+  } else {
+    await chooseBus('', '', {});
+  }
 }
 async function boot() {
   conf = await api('boot');
