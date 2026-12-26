@@ -192,8 +192,8 @@ function lightRig() {
   for (const [x, y, z, a] of [
     [14, 18, -16, 0.44],
     [-14, 16, 16, 0.38],
-    [14, 10, 14, 0.30],
-    [-14, 10, -14, 0.30],
+    [14, 10, 14, 0.3],
+    [-14, 10, -14, 0.3],
     [0, -14, -6, 0.48],
     [0, -14, 6, 0.48],
   ]) {
@@ -353,10 +353,10 @@ function texture(id, slot, script = false, ctc = false, preview = 0) {
   if (id == null) return null;
   const idx = ctc || script ? paint : 0,
     rev = preview ? 'thumb' + preview : script ? screen : 0;
-  const key = [id, idx, rev, script ? slot.s.uv : ''].join('/');
+  const key = [id, idx, rev, slot.s.clamp, script ? slot.s.uv : ''].join('/');
   if (cache.has(key)) return cache.get(key);
   const t = new T.Texture();
-  t.wrapS = t.wrapT = T.RepeatWrapping;
+  t.wrapS = t.wrapT = slot.s.clamp ? T.ClampToEdgeWrapping : T.RepeatWrapping;
   t.colorSpace = T.SRGBColorSpace;
   t.anisotropy = 4;
   const image = new Image();
@@ -426,8 +426,10 @@ export function build(meta, data) {
         metalness: 0,
         // Interior back faces (notably wheel wells) must not cover the tyres.
         side: s.twoSided || st || s.blend ? T.DoubleSide : T.FrontSide,
-        polygonOffset: st,
+        // Clamped text overlays can share the exact surface of the plate beneath.
+        polygonOffset: st || (s.clamp && s.blend),
         polygonOffsetFactor: -1,
+        polygonOffsetUnits: s.clamp && s.blend ? -2 : 0,
       });
       const mesh = new T.Mesh(geo, mat);
       mesh.renderOrder = st ? 3 : s.blend ? 2 : 0;
@@ -591,7 +593,11 @@ export function view(n, immediate = false) {
       }
       const pos = model.bus.driver
         ? vec(model.bus.driver)
-        : new V((blo[0] + bhi[0]) * 0.5 - 0.67, clamp(blo[1] + (bhi[1] - blo[1]) * 0.58, 1.5, 2.3), blo[2] + 1.3);
+        : new V(
+            (blo[0] + bhi[0]) * 0.5 - 0.67,
+            clamp(blo[1] + (bhi[1] - blo[1]) * 0.58, 1.5, 2.3),
+            blo[2] + 1.3,
+          );
       move(pos, new V(pos.x, pos.y - 0.18, pos.z - 1.5), 58, immediate);
       return;
     }
@@ -600,14 +606,13 @@ export function view(n, immediate = false) {
     const cz = (blo[2] + bhi[2]) * 0.5;
     const drvY = model.bus.driver?.[1];
     const paxRaw = model.bus.pax;
-    const paxY =
-      paxRaw && paxRaw[1] >= blo[1] + 1.1 && paxRaw[1] <= bhi[1] - 0.25 ? paxRaw[1] : null;
+    const paxY = paxRaw && paxRaw[1] >= blo[1] + 1.1 && paxRaw[1] <= bhi[1] - 0.25 ? paxRaw[1] : null;
     const rawY =
       drvY != null && paxY != null
         ? (drvY + paxY) * 0.5
         : drvY != null
           ? drvY + 0.14
-          : paxY ?? blo[1] + (bhi[1] - blo[1]) * 0.62;
+          : (paxY ?? blo[1] + (bhi[1] - blo[1]) * 0.62);
     const cy = clamp(rawY, blo[1] + 1.32, bhi[1] - 0.48);
     const pos = new V(cx, cy, cz);
     move(pos, new V(cx, cy - 0.06, cz - 2.5), 64, immediate);
@@ -670,7 +675,7 @@ const width = 352,
 const sampleCamera = new T.PerspectiveCamera(37, width / thumbHeight, 0.018, 100);
 export function composition(place) {
   if (!place || !model) return null;
-  return { ...locator.frame(place, width / thumbHeight, 0, true), inside: place.inside };
+  return { ...locator.frame(place, width / thumbHeight, 0, true, true), inside: place.inside };
 }
 // No live camera, canvas or preset updates between awaiting textures and
 // restoring the scene. An offscreen render target keeps the viewport stable.

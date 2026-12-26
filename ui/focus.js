@@ -7,7 +7,8 @@ const mid = (b) => b.getCenter(new V()),
 const span = (b) => size(b).length();
 const doorName = /doortype|door_type|ist_sst|sst_ist|vis_tueren/i;
 const boardPos = /pos_(left|right|rear|front)/i;
-const seatName = /seat_type|sitztyp|vis_sitze/i;
+const seatName = /seat_type|sitztyp|vis_sitze|gardine|curtain|teppich|carpet|gepaeckablage|luggage|rack/i;
+const roofName = /dachluk|roof_|ac_type|ac_service|klima_variante|klimaanlage|cng_tank|schriftzug_dach/i;
 
 // A buffer contains the vertices of every material on the O3D object. Only
 // indexed triangles of this draw call belong in its bounds and camera samples.
@@ -30,12 +31,13 @@ function sample(mesh, box) {
   const out = [],
     p = new V(),
     v = new V();
+  const pad = box.clone().expandByScalar(0.03);
   const step = Math.max(3, 3 * Math.floor(index.count / 72));
   for (let j = 0; j < index.count; j += step) {
     p.set(0, 0, 0);
     for (let k = 0; k < 3; k++) p.add(v.fromBufferAttribute(position, index.array[j + k]));
     p.multiplyScalar(1 / 3).applyMatrix4(mesh.matrixWorld);
-    if (box.containsPoint(p)) out.push(p.clone());
+    if (pad.containsPoint(p)) out.push(p.clone());
   }
   return out;
 }
@@ -51,6 +53,7 @@ function surfaceNormal(meshes, box) {
     n = new V(),
     ctr = new V(),
     nmat = new Matrix3();
+  const pad = box.clone().expandByScalar(0.03);
   for (const mesh of meshes) {
     const {
       index,
@@ -63,7 +66,7 @@ function surfaceNormal(meshes, box) {
       b.fromBufferAttribute(position, index.array[j + 1]).applyMatrix4(mesh.matrixWorld);
       c.fromBufferAttribute(position, index.array[j + 2]).applyMatrix4(mesh.matrixWorld);
       ctr.copy(a).add(b).add(c).multiplyScalar(1 / 3);
-      if (!box.containsPoint(ctr)) continue;
+      if (!pad.containsPoint(ctr)) continue;
       ab.subVectors(b, a);
       ac.subVectors(c, a);
       n.crossVectors(ab, ac);
@@ -73,47 +76,61 @@ function surfaceNormal(meshes, box) {
   return acc.lengthSq() > 1e-8 ? acc.normalize() : null;
 }
 
-// Split disconnected islands sharing a draw call (e.g. paired fog lamps, wheels,
-// mirrors, or left/right marker lights). Never split a continuous face.
-function islands(mesh, box) {
-  if (span(box) < 0.42) return [box];
+// Recursively split disconnected islands along z, x, and y so paired left/right
+// or front/rear subparts never stay merged across the bus centerline.
+function splitAxis(mesh, box, axis) {
+  const len = box.max[axis] - box.min[axis];
+  if (len < 0.42) return [box];
   const {
     index,
     attributes: { position },
   } = mesh.geometry;
-  const answer = [];
-  const v = new V();
-  for (const axis of ['z', 'x']) {
-    const len = box.max[axis] - box.min[axis];
-    if (len < 0.42) continue;
-    const bins = Array.from({ length: Math.min(180, Math.ceil(len / 0.06)) }, () => new Box3());
-    for (let j = 0; j < index.count; j += 3) {
-      let lo = bins.length - 1,
-        hi = 0;
-      for (let k = 0; k < 3; k++) {
-        v.fromBufferAttribute(position, index.array[j + k]);
-        const at = clamp(Math.floor(((v[axis] - box.min[axis]) / len) * bins.length), 0, bins.length - 1);
-        bins[at].expandByPoint(v);
-        lo = Math.min(lo, at);
-        hi = Math.max(hi, at);
-      }
-      for (let k = lo + 1; k < hi; k++) bins[k].union(bins[lo]).union(bins[hi]);
+  const bins = Array.from({ length: Math.min(180, Math.ceil(len / 0.06)) }, () => new Box3());
+  const v = new V(),
+    t = [new V(), new V(), new V()];
+  const pad = box.clone().expandByScalar(0.01);
+  for (let j = 0; j < index.count; j += 3) {
+    let insideBox = false;
+    for (let k = 0; k < 3; k++) {
+      t[k].fromBufferAttribute(position, index.array[j + k]);
+      if (pad.containsPoint(t[k])) insideBox = true;
     }
-    let last = -1,
-      group;
-    for (const [j, b] of bins.entries()) {
-      if (b.isEmpty()) continue;
-      if (!group || ((j - last - 1) * len) / bins.length > 0.26) {
-        group = new Box3();
-        answer.push(group);
-      }
-      group.union(b);
-      last = j;
+    if (!insideBox) continue;
+    let lo = bins.length - 1,
+      hi = 0;
+    for (let k = 0; k < 3; k++) {
+      v.copy(t[k]);
+      const at = clamp(Math.floor(((v[axis] - box.min[axis]) / len) * bins.length), 0, bins.length - 1);
+      bins[at].expandByPoint(v);
+      lo = Math.min(lo, at);
+      hi = Math.max(hi, at);
     }
-    if (answer.length > 1) return answer;
-    answer.length = 0;
+    for (let k = lo + 1; k < hi; k++) bins[k].union(bins[lo]).union(bins[hi]);
   }
-  return [box];
+  const answer = [];
+  let last = -1,
+    group;
+  for (const [j, b] of bins.entries()) {
+    if (b.isEmpty()) continue;
+    if (!group || ((j - last - 1) * len) / bins.length > 0.26) {
+      group = new Box3();
+      answer.push(group);
+    }
+    group.union(b);
+    last = j;
+  }
+  return answer.length > 1 ? answer : [box];
+}
+
+function islands(mesh, box) {
+  if (span(box) < 0.42) return [box];
+  let boxes = [box];
+  for (const axis of ['z', 'x', 'y']) {
+    const next = [];
+    for (const b of boxes) next.push(...splitAxis(mesh, b, axis));
+    boxes = next;
+  }
+  return boxes;
 }
 
 function mergePieces(pieces, gap) {
@@ -160,18 +177,164 @@ export class Locator {
     this.model = model;
     this.groups = groups;
     this.hull = new Box3(...model.bounds.map((a) => new V(...a)));
-    this.center = mid(this.hull);
-    this.hullSize = size(this.hull);
-    // Derive realistic interior eye height from OMSI driver/pax cameras (critical for high-floor coaches!)
+    const rawParts =
+      model.bodyBoundsParts?.length ? model.bodyBoundsParts : [model.bodyBounds || model.bounds];
+    this.bodyParts = rawParts.map((b) => new Box3(...b.map((a) => new V(...a))));
+    this.body = this.bodyParts[0].clone();
+    this.center = mid(this.body);
+    this.bodySize = size(this.body);
+    // Derive realistic interior eye height from OMSI driver/pax cameras (clamped inside real cabin roofline)
     const paxY = model.bus.pax?.[1];
     const drvY = model.bus.driver?.[1];
-    this.eyeY = paxY ?? drvY ?? this.hull.min.y + this.hullSize.y * 0.56;
+    const rawEye = paxY ?? drvY ?? this.body.min.y + this.bodySize.y * 0.58;
+    this.eyeY = clamp(rawEye, this.body.min.y + 1.25, this.body.max.y - 0.36);
     this.cached = new WeakMap();
   }
+
+  bodyAt(p) {
+    if (this.bodyParts.length <= 1) return this.body;
+    let best = this.bodyParts[0],
+      bestD = Infinity;
+    for (const b of this.bodyParts) {
+      const d = b.distanceToPoint(p);
+      if (d < bestD) {
+        best = b;
+        bestD = d;
+      }
+    }
+    return best;
+  }
+
+  orientPlace(o, name, door, direction) {
+    const p = o.p,
+      extent = size(o.box),
+      body = this.bodyAt(p),
+      bCenter = mid(body),
+      bSize = size(body),
+      halfX = bSize.x * 0.5;
+    const dzFront = p.z - body.min.z,
+      dzRear = body.max.z - p.z,
+      dz = Math.min(dzFront, dzRear);
+    const roof = roofName.test(name);
+    const top =
+      !o.inside &&
+      (roof ||
+        (p.y > body.max.y - 0.38 &&
+          extent.y < 0.78 &&
+          Math.abs(p.x) < halfX * 0.92 &&
+          dz > 0.75 &&
+          !direction));
+    const end =
+      direction === 'front' ||
+      direction === 'rear' ||
+      (dz < 1.1 &&
+        !door &&
+        !top &&
+        (!direction || /front|rear/.test(direction)) &&
+        (Math.abs(p.x) < halfX * 0.88 || extent.z < extent.x));
+    const sign = (v) => (v < 0 ? -1 : 1);
+    const surf = o.deltaNormal?.lengthSq() > 0.2 ? o.deltaNormal : surfaceNormal(o.meshes, o.box);
+
+    o.top = top;
+    o.door = door;
+
+    if (o.inside) {
+      const cockpit = dzFront < 2.45;
+      const origin =
+        cockpit && this.model.bus.driver
+          ? new V(...this.model.bus.driver)
+          : new V(
+              0,
+              this.eyeY,
+              clamp(p.z + (p.z < bCenter.z ? 1.05 : -1.05), body.min.z + 0.75, body.max.z - 0.75),
+            );
+      const toVantage = origin.clone().sub(p);
+      if (toVantage.lengthSq() > 0.04) toVantage.normalize();
+      else toVantage.set(0, 0.08, 1).normalize();
+      if (surf && surf.dot(toVantage) > 0.25) {
+        o.normal = surf.clone().multiplyScalar(0.5).addScaledVector(toVantage, 0.5).normalize();
+      } else {
+        o.normal = toVantage;
+      }
+      return;
+    }
+
+    if (top) {
+      // Crisp 3/4 elevated side-top view (~40° elevation) shows 3D profile & roof layout cleanly
+      // without shoving roof AC units into the top-left HUD corner.
+      const sx = Math.abs(p.x) > 0.22 ? sign(p.x) : 1;
+      const sz = p.z <= bCenter.z ? -0.34 : 0.34;
+      o.normal = new V(sx * 0.74, 0.64, sz).normalize();
+      return;
+    }
+
+    const high = p.y > body.min.y + bSize.y * 0.65;
+    const ny = high ? 0.08 : 0.14;
+    let geomDir;
+    if (end) {
+      const zSign = direction === 'front' ? -1 : direction === 'rear' ? 1 : dzFront <= dzRear ? -1 : 1;
+      // A head-on view hides the depth of a swept-back brow. Show its
+      // profile from the same front corner in the viewport and option cards.
+      if (zSign < 0 && high && extent.x > bSize.x * 0.65 && extent.z > 0.25 && extent.y < 1) {
+        o.profile = true;
+        o.normal = new V(0.88, 0.12, -0.52).normalize();
+        return;
+      }
+      const xLean = Math.abs(p.x) > 0.35 ? 0.24 * sign(p.x) : 0.14;
+      geomDir = new V(xLean, ny, zSign).normalize();
+    } else {
+      const xSign = direction === 'left' ? -1 : direction === 'right' ? 1 : sign(p.x || 1);
+      const zLean = door ? -0.22 : p.z < bCenter.z ? -0.18 : 0.14;
+      geomDir = new V(xSign, ny, zLean).normalize();
+    }
+    const outward = p.clone().sub(bCenter).normalize();
+    if (surf && surf.dot(outward) > 0.35 && surf.dot(geomDir) > 0.35) {
+      o.normal = surf.clone().multiplyScalar(0.55).addScaledVector(geomDir, 0.45).normalize();
+      o.normal.y = clamp(o.normal.y, 0.04, 0.36);
+      o.normal.normalize();
+    } else {
+      o.normal = geomDir;
+    }
+  }
+
   locations(variable, state, before = null) {
     const name = variable.name,
       anchor = state.anchors[name],
-      door = doorName.test(name);
+      door = doorName.test(name),
+      direction = name.match(boardPos)?.[1]?.toLowerCase();
+
+    // Prefer exact geometric Delta clusters computed in Rust (unchanged copy-pasted geometry
+    // like identical headlights and opposite-side switches are already stripped!).
+    if (anchor?.spots?.length) {
+      const list = [];
+      for (const s of anchor.spots) {
+        const box = new Box3(new V(...s.box[0]), new V(...s.box[1]));
+        if (box.isEmpty()) continue;
+        const p = new V(...s.p);
+        const inside = !!anchor.inside;
+        // For long interior cabin strips (seats, curtains, carpets, luggage racks), focus a
+        // clean 1.9m front-mid showcase section instead of backing up behind cabin partitions.
+        if (inside && seatName.test(name) && size(box).z > 2.6) {
+          box.max.z = box.min.z + 1.9;
+          if (box.min.x < -0.5 && box.max.x > 0.5) box.max.x = -0.15;
+          box.max.y = Math.min(box.max.y, box.min.y + 1.45);
+          p.copy(mid(box));
+        }
+        const meshes = new Set();
+        for (const id of s.ids || []) {
+          const g = this.groups[id];
+          if (g) for (const m of g.children) meshes.add(m);
+        }
+        const dn = s.normal ? new V(...s.normal) : null;
+        const o = { box, p, meshes, inside, area: s.area || 0, deltaNormal: dn };
+        o.frontDisplay = variable.matrix && !direction && p.z < this.body.min.z + 1.05;
+        this.orientPlace(o, name, door, direction);
+        list.push(o);
+      }
+      if (list.length) return list;
+    }
+
+    // Fallback path when no Rust Delta spots exist (e.g. inactive variable inspected via "显示全部变量")
     const changed = changedMeshes(this.model, before, state);
     const visible = changed.filter((i) => state.visible[i]);
     let ids = visible.length ? visible : changed.length ? changed : anchor?.ids || [];
@@ -181,8 +344,7 @@ export class Locator {
       );
       if (matching.length) ids = matching;
     }
-    // Roof-mounted equipment may also toggle a dashboard switch.
-    const roof = /dachluk|roof_|ac_type|klima_variante|klimaanlage|cng_tank|schriftzug_dach/i.test(name);
+    const roof = roofName.test(name);
     const pieces = [];
     for (const i of ids) {
       const g = this.groups[i],
@@ -197,8 +359,7 @@ export class Locator {
         }
       }
     }
-    let list = mergePieces(pieces, door ? 1.55 : 0.22);
-    const direction = name.match(boardPos)?.[1]?.toLowerCase();
+    let list = mergePieces(pieces, door ? 1.45 : 0.28);
     const testSide = (p) =>
       direction === 'left'
         ? p.x < -0.72
@@ -212,92 +373,79 @@ export class Locator {
     if (direction) list = list.filter((o) => testSide(mid(o.box)));
     if (roof && list.some((o) => mid(o.box).y > this.center.y + 0.55))
       list = list.filter((o) => mid(o.box).y > this.center.y + 0.55);
-    if (/ext_lamp|exterior/i.test(name) && list.some((o) => mid(o.box).x > 1))
-      list = list.filter((o) => mid(o.box).x > 1);
     if (door && list.length > 1) list = list.sort((a, b) => span(b.box) - span(a.box)).slice(0, 1);
-    if (seatName.test(name)) {
-      for (const o of list)
-        if (size(o.box).z > 2.3) {
-          const b = o.box;
-          b.max.z = b.min.z + 1.35;
-          if (b.min.x < -0.5 && b.max.x > 0.5) b.max.x = -0.32;
-          b.max.y = Math.min(b.max.y, b.min.y + 1.32);
-        }
-    }
     for (const o of list) {
-      const p = (o.p = mid(o.box)),
-        extent = size(o.box);
       o.inside =
-        anchor?.inside ?? (Math.abs(p.x) < 1.05 && p.y < this.center.y + 0.78 && this.hull.containsPoint(p));
-      o.door = door;
-      const dzFront = p.z - this.hull.min.z,
-        dzRear = this.hull.max.z - p.z,
-        dz = Math.min(dzFront, dzRear);
-      const top =
-        roof || (p.y > this.hull.max.y - 0.62 && extent.y < 0.65 && Math.abs(p.x) < 0.92 && dz > 0.9);
-      const end =
-        direction === 'front' ||
-        direction === 'rear' ||
-        (dz < 1.08 &&
-          !door &&
-          (!direction || /front|rear/.test(direction)) &&
-          (Math.abs(p.x) < 0.98 || extent.z < extent.x));
-      const sign = (v) => (v < 0 ? -1 : 1);
-      const surf = surfaceNormal(o.meshes, o.box);
-
-      if (o.inside) {
-        const cockpit = dzFront < 2.25;
-        const origin =
-          cockpit && this.model.bus.driver
-            ? new V(...this.model.bus.driver)
-            : new V(0, this.eyeY, clamp(p.z + (p.z < this.center.z ? 0.9 : -0.9), this.hull.min.z + 0.8, this.hull.max.z - 0.8));
-        const toVantage = origin.sub(p).normalize();
-        if (surf && surf.dot(toVantage) > 0.2) {
-          o.normal = surf.clone().multiplyScalar(0.55).addScaledVector(toVantage, 0.45).normalize();
-        } else {
-          o.normal = toVantage.lengthSq() > 0.1 ? toVantage : new V(0, 0.08, 1).normalize();
-        }
-      } else if (top) {
-        o.normal = new V(0.24, 0.92, -0.28).normalize();
-      } else {
-        const geomDir = end
-          ? new V(0.14 * sign(p.x || 1), 0.08, dzFront <= dzRear ? -1 : 1).normalize()
-          : new V(sign(p.x || 1), 0.1, door ? -0.18 : -0.08).normalize();
-        const outward = p.clone().sub(this.center).normalize();
-        if (surf && surf.dot(outward) > 0.25 && surf.dot(geomDir) > 0.15) {
-          o.normal = surf.clone().multiplyScalar(0.65).addScaledVector(geomDir, 0.35).normalize();
-          o.normal.y = clamp(o.normal.y, 0.02, 0.45);
-          o.normal.normalize();
-        } else {
-          o.normal = geomDir;
-        }
+        anchor?.inside ??
+        (Math.abs(mid(o.box).x) < 1.05 && mid(o.box).y < this.center.y + 0.78 && this.body.containsPoint(mid(o.box)));
+      if (o.inside && seatName.test(name) && size(o.box).z > 2.6) {
+        o.box.max.z = o.box.min.z + 1.9;
+        if (o.box.min.x < -0.5 && o.box.max.x > 0.5) o.box.max.x = -0.15;
+        o.box.max.y = Math.min(o.box.max.y, o.box.min.y + 1.45);
       }
+      o.p = mid(o.box);
+      o.area = span(o.box) * span(o.box);
+      this.orientPlace(o, name, door, direction);
     }
     return list.sort((a, b) => a.p.z - b.p.z || b.p.x - a.p.x);
   }
 
   closest(list, eye, previous) {
     if (!list.length) return -1;
+    if (previous) {
+      return list.reduce(
+        (best, o, i) => (o.p.distanceToSquared(previous) < list[best].p.distanceToSquared(previous) ? i : best),
+        0,
+      );
+    }
+    // A list selection compares fonts on the large front display. A click on a
+    // side or rear pin uses the explicit position above.
+    const display = list.findIndex((o) => o.frontDisplay);
+    if (display >= 0) return display;
+    // On initial selection, restrict to primary-significance spots (>= 35% of largest changed area)
+    // so a small secondary spot never steals focus from the main geometry change.
+    const maxArea = list.reduce((m, o) => Math.max(m, o.area || 0), 0);
+    const thresh = maxArea * 0.35;
     const cost = (o) =>
-      previous
-        ? o.p.distanceToSquared(previous)
-        : o.p.distanceTo(eye) + (o.inside ? 0 : 6 * (1 - o.normal.dot(eye.clone().sub(o.p).normalize())));
-    return list.reduce((best, o, i) => (cost(o) < cost(list[best]) ? i : best), 0);
+      o.p.distanceTo(eye) + (o.inside ? 0 : 5 * (1 - o.normal.dot(eye.clone().sub(o.p).normalize())));
+    let best = 0,
+      bestCost = Infinity;
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      if (maxArea > 0 && (o.area || 0) < thresh) continue;
+      const c = cost(o);
+      if (c < bestCost) {
+        best = i;
+        bestCost = c;
+      }
+    }
+    return best;
   }
 
-  frame(place, aspect, angle = 0, probe = true) {
-    const { p, normal, box, inside, door, meshes } = place;
-    const fov = inside ? 58 : 36;
+  frame(place, aspect, angle = 0, probe = true, thumb = false) {
+    const { p, normal, box, inside, door, top, meshes } = place;
     const extent = size(box);
-    const targets = [p];
+    const boxOffset = mid(box).sub(p);
+    const diag = extent.length();
+    // Tighter FOV for small interior switches so they fill the view cleanly; telephoto 35° outside
+    const fov = inside ? (diag < 0.45 ? 46 : 58) : 35;
+    const fill = place.profile ? (thumb ? 0.83 : 0.71) : thumb ? (inside ? 0.66 : 0.68) : inside ? 0.56 : 0.54;
+    const body = this.bodyAt(p),
+      bSize = size(body);
+
+    const targets = [];
     if (probe) {
       const samples = [];
       for (const m of meshes) samples.push(...sample(m, box));
-      const axis = extent.y > Math.max(extent.x, extent.z) ? 'y' : extent.x > extent.z ? 'x' : 'z';
-      samples.sort((a, b) => a[axis] - b[axis]);
-      for (const q of [0.16, 0.4, 0.62, 0.84])
-        if (samples.length) targets.push(samples[Math.floor(q * samples.length)]);
+      if (samples.length) {
+        const axis = extent.y > Math.max(extent.x, extent.z) ? 'y' : extent.x > extent.z ? 'x' : 'z';
+        samples.sort((a, b) => a[axis] - b[axis]);
+        for (const q of [0.15, 0.38, 0.5, 0.64, 0.85])
+          targets.push(samples[Math.floor(q * (samples.length - 1))]);
+      }
     }
+    if (!targets.length) targets.push(p);
+
     // Include opaque and alpha-cutout walls/frames as blockers (skip transparent glass)
     const blockers = [];
     if (probe)
@@ -311,39 +459,51 @@ export class Locator {
     const yawPitch = inside
       ? [
           [0, 0],
-          [0.45, 0],
-          [-0.45, 0],
-          [0, 0.2],
-          [0, -0.18],
-          [0.92, 0.1],
-          [-0.92, 0.1],
-          [1.45, 0],
-          [-1.45, 0],
+          [0.42, 0],
+          [-0.42, 0],
+          [0, 0.18],
+          [0, -0.16],
+          [0.88, 0.08],
+          [-0.88, 0.08],
+          [1.4, 0],
+          [-1.4, 0],
           [Math.PI, 0.08],
         ]
-      : [
-          [0, 0],
-          [0.34, 0.08],
-          [-0.34, 0.08],
-          [0, 0.26],
-          [0.68, 0.12],
-          [-0.68, 0.12],
-          [0, -0.14],
-          [1.05, 0.18],
-          [-1.05, 0.18],
-        ];
+      : top
+        ? [
+            [0, 0],
+            [0.45, -0.06],
+            [-0.45, -0.06],
+            [0, 0.18],
+            [0.95, 0],
+            [-0.95, 0],
+            [Math.PI, 0],
+          ]
+        : [
+            [0, 0],
+            [0.32, 0.06],
+            [-0.32, 0.06],
+            [0, 0.22],
+            [0.64, 0.1],
+            [-0.64, 0.1],
+            [0, -0.1],
+            [1.0, 0.14],
+            [-1.0, 0.14],
+          ];
 
-    const halfW = Math.min(0.92, Math.max(0.55, this.hullSize.x * 0.36));
-    const minInY = Math.max(this.hull.min.y + 0.78, this.eyeY - 0.85);
-    const maxInY = this.hull.max.y - 0.28;
-    const minInZ = this.hull.min.z + 0.48;
-    const maxInZ = this.hull.max.z - 0.52;
-    const hullPad = this.hull.clone().expandByScalar(0.52);
+    const halfW = Math.min(0.94, Math.max(0.55, bSize.x * 0.38));
+    const minInY = Math.max(body.min.y + 0.72, this.eyeY - 0.85);
+    const maxInY = body.max.y - 0.24;
+    const minInZ = body.min.z + 0.44;
+    const maxInZ = body.max.z - 0.48;
+    const bodyPad = body.clone().expandByScalar(0.45);
+    const bodyInner = body.clone().expandByScalar(0.15);
 
     const candidatePositions = [];
     for (const [index, [yaw, pitch]] of yawPitch.entries()) {
       const dir = normal.clone().applyAxisAngle(up, yaw + angle);
-      if (angle && Math.abs(dir.y) > 0.85) dir.setY(0.38).normalize();
+      if (angle && top) dir.y = clamp(dir.y, 0.45, 0.78);
+      else if (angle && Math.abs(dir.y) > 0.82) dir.setY(0.38).normalize();
       const sideAxis = up.clone().cross(dir);
       if (sideAxis.lengthSq() > 1e-4 && pitch !== 0) {
         dir.applyAxisAngle(sideAxis.normalize(), pitch).normalize();
@@ -357,42 +517,49 @@ export class Locator {
       for (const x of [-0.5, 0.5])
         for (const y of [-0.5, 0.5])
           for (const z of [-0.5, 0.5]) {
-            const c = new V(x, y, z).multiply(extent);
+            // The area-weighted target may be offset from the box centre.
+            const c = new V(x, y, z).multiply(extent).add(boxOffset);
             const width = Math.abs(c.dot(right)) / Math.max(0.5, aspect),
               height = Math.abs(c.dot(vertical));
-            d = Math.max(d, c.dot(dir) + Math.max(width, height) / (tangent * (inside ? 0.62 : 0.66)));
+            d = Math.max(d, c.dot(dir) + Math.max(width, height) / (tangent * fill));
           }
-      d = clamp(d + 0.08, inside ? 0.34 : door ? 3.8 : 1.28, inside ? 2.3 : 11.5);
+      const minD = inside ? (diag < 0.25 ? 0.28 : 0.38) : door ? 3.6 : thumb ? 1.15 : 1.35;
+      const maxD = inside ? 2.4 : 11.5;
+      d = clamp(d + 0.08, minD, maxD);
       const pos = p.clone().addScaledVector(dir, d);
       if (inside) {
         pos.x = clamp(pos.x, -halfW, halfW);
         pos.z = clamp(pos.z, minInZ, maxInZ);
         pos.y = clamp(pos.y, minInY, maxInY);
       } else {
-        // Keep exterior camera strictly outside the bus hull so it never clips inside
-        if (hullPad.containsPoint(pos)) {
-          const push = Math.max(
-            d,
-            Math.abs(dir.x) > 0.3 ? (hullPad.max.x - Math.abs(p.x)) / Math.abs(dir.x) + 0.65 : 0,
-            Math.abs(dir.z) > 0.3 ? (Math.max(hullPad.max.z - p.z, p.z - hullPad.min.z) * 0.12 + 1.1) : 0,
-          );
-          pos.copy(p).addScaledVector(dir, Math.max(d, push));
+        // Strictly keep exterior camera outside the bus body hull so it never clips inside
+        if (bodyPad.containsPoint(pos)) {
+          const pushX = Math.abs(dir.x) > 0.2 ? (bodyPad.max.x - Math.abs(p.x)) / Math.abs(dir.x) + 0.55 : 0;
+          const pushY = dir.y > 0.2 ? (bodyPad.max.y - p.y) / dir.y + 0.55 : 0;
+          const pushZ =
+            Math.abs(dir.z) > 0.2
+              ? ((dir.z < 0 ? p.z - bodyPad.min.z : bodyPad.max.z - p.z) / Math.abs(dir.z)) + 0.55
+              : 0;
+          const push = Math.max(d, pushX, pushY, pushZ);
+          pos.copy(p).addScaledVector(dir, clamp(push, d, maxD));
         }
-        pos.y = Math.max(pos.y, this.hull.min.y + 0.25);
+        pos.y = Math.max(pos.y, body.min.y + 0.28);
       }
-      candidatePositions.push({ pos, d, index });
+      // When user explicitly clicked "换角度", strongly prefer index 0 (the requested angle)
+      const anglePenalty = angle ? index * 0.45 : index * 0.14;
+      candidatePositions.push({ pos, d, penalty: anglePenalty });
     }
 
     // Add real cabin anchor viewpoints for interior targets (driver seat & aisle front/back)
-    if (inside) {
-      if (p.z < this.hull.min.z + 2.6 && this.model.bus.driver) {
+    if (inside && !angle) {
+      if (p.z < body.min.z + 2.6 && this.model.bus.driver) {
         const drv = new V(...this.model.bus.driver);
         drv.y = clamp(drv.y, minInY, maxInY);
-        candidatePositions.push({ pos: drv, d: Math.max(0.5, drv.distanceTo(p)), index: 1 });
+        candidatePositions.push({ pos: drv, d: Math.max(0.45, drv.distanceTo(p)), penalty: 0.12 });
       }
-      for (const dz of [1.1, -1.1, 1.8, -1.8]) {
+      for (const dz of [1.0, -1.0, 1.7, -1.7]) {
         const aisle = new V(0, clamp(this.eyeY, minInY, maxInY), clamp(p.z + dz, minInZ, maxInZ));
-        candidatePositions.push({ pos: aisle, d: Math.max(0.5, aisle.distanceTo(p)), index: 3 });
+        candidatePositions.push({ pos: aisle, d: Math.max(0.45, aisle.distanceTo(p)), penalty: 0.35 });
       }
     }
 
@@ -401,12 +568,23 @@ export class Locator {
     let pullFallback = null,
       bestGap = -1;
 
-    for (const { pos, d, index } of candidatePositions) {
+    for (const { pos, d, penalty } of candidatePositions) {
       const len = pos.distanceTo(p);
-      if (len < 0.12) continue;
+      if (len < 0.14) continue;
       let clear = 0;
+      let nearClip = false;
       let deepestHitDist = -1;
       if (probe) {
+        // Near-lens clearance check: ensure no seatback/pillar/ceiling grazes right in front of lens
+        const fwd = p.clone().sub(pos).normalize();
+        const nearRay = new Raycaster(pos, fwd, 0.01, Math.min(0.22, len * 0.45));
+        for (const { m, b } of blockers) {
+          if (!nearRay.ray.intersectsBox(b)) continue;
+          if (nearRay.intersectObject(m, false).length) {
+            nearClip = true;
+            break;
+          }
+        }
         for (const [ti, v] of targets.entries()) {
           const delta = v.clone().sub(pos),
             distance = delta.length();
@@ -433,23 +611,26 @@ export class Locator {
 
       if (deepestHitDist > 0) {
         const remaining = len - deepestHitDist;
-        if (remaining > bestGap && remaining >= (inside ? 0.28 : 0.65)) {
+        const dirToTarget = p.clone().sub(pos).normalize();
+        const pulled = pos.clone().addScaledVector(dirToTarget, deepestHitDist + (inside ? 0.12 : 0.24));
+        // Never allow exterior pullFallback to push the camera INSIDE the bus body!
+        const safeOutside = inside || !bodyInner.containsPoint(pulled);
+        if (safeOutside && remaining > bestGap && remaining >= (inside ? 0.28 : 0.7)) {
           bestGap = remaining;
-          const dirToTarget = p.clone().sub(pos).normalize();
-          pullFallback = pos.clone().addScaledVector(dirToTarget, deepestHitDist + (inside ? 0.12 : 0.22));
+          pullFallback = pulled;
         }
       }
 
       const ratioPenalty = Math.max(0, 1 - len / d) * 1.4;
-      const quality = (clear / targets.length) * 10 - index * 0.14 - ratioPenalty;
+      const clipPenalty = nearClip ? 4.5 : 0;
+      const quality = (clear / targets.length) * 10 - penalty - ratioPenalty - clipPenalty;
       if (quality > score) {
         best = { pos, target: p.clone(), fov, clear };
         score = quality;
       }
-      if (!probe || (clear === targets.length && len > d * 0.84)) break;
+      if (!probe || (clear === targets.length && !nearClip && len > d * 0.84)) break;
     }
 
-    // If every tested ray was blocked on the center target, use the unobstructed pull-past-blocker position
     if (probe && best && best.clear === 0 && pullFallback) {
       return { pos: pullFallback, target: p.clone(), fov };
     }

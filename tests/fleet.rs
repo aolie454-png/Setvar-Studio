@@ -1,6 +1,103 @@
 use setvar_studio::{Vars, config, root, texture, vehicle::Vehicle};
 #[test]
 #[ignore]
+fn stock_d86_depth() {
+    let bus = Vehicle::load(&root(), "Vehicles/MAN_SD202/MAN_D86.bus").unwrap();
+    let paint = bus.paint("Veltins").unwrap();
+    let meshes = bus.meta["meshes"].as_array().unwrap();
+    let hull = meshes
+        .iter()
+        .find(|m| {
+            m["file"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .ends_with("d86_wagenkasten.o3d")
+        })
+        .unwrap();
+    let body = &hull["subs"][0];
+    assert_eq!(body["blend"], false);
+    let id = body["tex"].as_u64().unwrap() as usize;
+    assert!(bus.sources[id].opaque && bus.sources[id].trans.is_empty());
+    let idx = bus
+        .catalog
+        .paints
+        .iter()
+        .position(|p| std::ptr::eq(p, paint))
+        .unwrap();
+    let pixels = image::load_from_memory(&bus.texture(id, idx).unwrap())
+        .unwrap()
+        .to_rgba8();
+    assert!(pixels.pixels().all(|p| p[3] == 255));
+    let plates = meshes
+        .iter()
+        .find(|m| {
+            m["file"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .ends_with("d_alt_wagennummer.o3d")
+        })
+        .unwrap();
+    for sub in plates["subs"].as_array().unwrap() {
+        assert_eq!(sub["clamp"], true);
+        let tex = sub["tex"].as_u64().unwrap() as usize;
+        assert!(bus.sources[tex].text_decal);
+        let decal = image::load_from_memory(&bus.texture(tex, idx).unwrap())
+            .unwrap()
+            .to_rgba8();
+        assert!(decal.pixels().any(|p| p[3] > 200));
+        assert!(decal.enumerate_pixels().all(|(x, y, p)| (x > 0
+            && y > 0
+            && x + 1 < decal.width()
+            && y + 1 < decal.height())
+            || p[3] == 0));
+    }
+    let used = bus.screen(&bus.base(paint, &Vars::new()), "109", "GRUNDORF");
+    assert!(
+        used.iter()
+            .any(|font| font.eq_ignore_ascii_case("Annax Large"))
+    );
+    assert!(bus.screen_stats()[0][3..=5].iter().all(|&n| n > 0));
+    assert!(
+        bus.sources
+            .iter()
+            .any(|s| s.trans.eq_ignore_ascii_case("D86_trans.tga") && !s.opaque)
+    );
+}
+#[test]
+#[ignore]
+fn stock_sd202_family() {
+    for year in 87..=92 {
+        let file = format!("Vehicles/MAN_SD202/MAN_D{year}.bus");
+        let bus = Vehicle::load(&root(), &file).unwrap();
+        let meshes = bus.meta["meshes"].as_array().unwrap();
+        let hull = meshes
+            .iter()
+            .find(|m| {
+                m["file"]
+                    .as_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .ends_with("_wagenkasten.o3d")
+            })
+            .unwrap();
+        let skin = hull["subs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|s| s["n"].as_u64())
+            .unwrap();
+        assert_eq!(skin["blend"], false, "{file} body depth");
+        let decals = bus.sources.iter().filter(|s| s.text_decal).count();
+        assert!(decals >= 2, "{file} missing clamped text");
+        let env = bus.base(&bus.catalog.paints[0], &Vars::new());
+        let fonts = bus.screen(&env, "109", "GRUNDORF");
+        assert!(!fonts.is_empty(), "{file} display fonts");
+    }
+}
+#[test]
+#[ignore]
 fn fleet() {
     let root = root();
     let list = config::scan(&root);
@@ -69,6 +166,11 @@ fn fleet() {
                     .count()
                     >= 191
             );
+            // Dead unused .cti engine/gearbox leftovers must be hidden; vp=2-only vis_ext_lamps goes to interior
+            let npg_opts = out["options"].as_object().unwrap();
+            assert!(!npg_opts.contains_key("vis_kasownik_silnik"));
+            assert!(!npg_opts.contains_key("vis_gear_count_voith"));
+            assert_eq!(out["anchors"]["vis_ext_lamps"]["inside"], true);
         }
         if file.contains("BVG") {
             assert_eq!(bus.parts.len(), 2);
@@ -84,6 +186,25 @@ fn fleet() {
             assert_eq!(texture::load(&glass).unwrap().dimensions(), (1, 1));
             assert_eq!(out["anchors"]["Tuer2_IST_SST"]["inside"], false);
             assert!(out["anchors"]["ALMEX_Input_Linie"].is_null());
+            let door = &out["anchors"]["Tuer2_IST_SST"]["box"];
+            assert!(
+                door[1][2].as_f64().unwrap() - door[0][2].as_f64().unwrap() < 2.0,
+                "Door framing should not include the interior ceiling"
+            );
+            // Geometric diff must cancel unchanged lower headlights and focus on upper roof brow (y > 2.2)
+            let front_spots = out["anchors"]["Front_Stadt_UE"]["spots"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                front_spots.len(),
+                1,
+                "Front_Stadt_UE should focus only on changed upper brow"
+            );
+            assert!(
+                front_spots[0]["p"][1].as_f64().unwrap() > 2.2,
+                "Front_Stadt_UE primary spot must be upper brow, got {:?}",
+                front_spots[0]["p"]
+            );
         }
         if file.contains("BRT") {
             assert!(
@@ -99,6 +220,20 @@ fn fleet() {
 
         if file.contains("TH_Ueberlandbus") {
             let opts = out["options"].as_object().unwrap();
+            // The O550 changes the whole roof and side glazing with the AC.
+            // All three configurations should frame the unit at the rear.
+            assert_eq!(opts["vis_klimaanlage"], serde_json::json!(["0", "1", "2"]));
+            for setting in [0., 1., 2.] {
+                let mut values = base.clone();
+                values.insert("vis_klimaanlage".into(), setting);
+                let ac = bus.evaluate(&values, 0);
+                let target = &ac["anchors"]["vis_klimaanlage"];
+                assert_eq!(target["inside"], false);
+                assert!(target["box"][0][1].as_f64().unwrap() > 3.1);
+                assert!(target["box"][0][2].as_f64().unwrap() > 2.);
+                assert!(target["box"][1][2].as_f64().unwrap() > 5.);
+                assert!(target["p"][2].as_f64().unwrap() > 3.5);
+            }
             // Derived script vis_* outputs and manual-bus dead Setvars must be hidden
             for hidden in [
                 "vis_eluke_vorne",
@@ -130,7 +265,10 @@ fn fleet() {
                     .unwrap();
                 let sub0 = &m["subs"].as_array().unwrap()[0];
                 assert_eq!(sub0["blend"], false, "{target_file} sub0 must be opaque");
-                assert_eq!(sub0["scale"], "", "{target_file} sub0 must ignore Envir_Brightness");
+                assert_eq!(
+                    sub0["scale"], "",
+                    "{target_file} sub0 must ignore Envir_Brightness"
+                );
             }
             // Transmap O550_Trans.dds must punch transparent window holes (alpha == 0)
             let trans_src = bus
@@ -138,7 +276,12 @@ fn fleet() {
                 .iter()
                 .position(|s| s.trans.to_lowercase().contains("o550_trans"))
                 .unwrap();
-            let paint_idx = bus.catalog.paints.iter().position(|x| x.name == p.name).unwrap();
+            let paint_idx = bus
+                .catalog
+                .paints
+                .iter()
+                .position(|x| x.name == p.name)
+                .unwrap();
             let png = bus.texture(trans_src, paint_idx).unwrap();
             let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
             assert!(
@@ -150,7 +293,22 @@ fn fleet() {
                 opts.len(),
                 bus.catalog.vars.len()
             );
-            assert_eq!(out["anchors"]["vis_piktogramm_kinderwagen"]["inside"], false);
+            assert_eq!(
+                out["anchors"]["vis_piktogramm_kinderwagen"]["inside"],
+                false
+            );
+            // License plates must be in Accessories (cat 3), not Engine (cat 0)
+            assert_eq!(bus.catalog.vars["vis_eurokennzeichen"].category, 3);
+            // Tow hook must focus on rear bumper (z > 5.0), never front dashboard indicator LED
+            let tow_spots = out["anchors"]["vis_anhaengerkupplung"]["spots"]
+                .as_array()
+                .unwrap();
+            assert_eq!(tow_spots.len(), 1);
+            assert!(
+                tow_spots[0]["p"][2].as_f64().unwrap() > 5.0,
+                "vis_anhaengerkupplung must focus on rear bumper, got {:?}",
+                tow_spots[0]["p"]
+            );
         }
 
         if file.contains("CW_IVECOBUS") {
@@ -193,9 +351,16 @@ fn fleet() {
                     "{int_var} must be interior"
                 );
             }
-            let dv = bus.bus.driver_view.expect("CW 12m driver_view must be parsed");
+            let dv = bus
+                .bus
+                .driver_view
+                .expect("CW 12m driver_view must be parsed");
             assert!((dv.fov - 60.0).abs() < 1.0);
             assert!((dv.pitch + 13.0).abs() < 1.0);
+            // Dead copy-pasted CNG .cti vars never read by this diesel bus must be hidden
+            let cw_opts = out["options"].as_object().unwrap();
+            assert!(!cw_opts.contains_key("sv_cng_left_cover"));
+            assert!(!cw_opts.contains_key("sv_cng_right_cover"));
         }
 
         let mut counts = [0; 4];

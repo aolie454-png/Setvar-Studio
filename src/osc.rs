@@ -202,6 +202,17 @@ impl Program {
         line: &str,
         dest: &str,
     ) -> (Vec<RgbaImage>, Vec<String>) {
+        let (canvas, used, _) = self.render_tracked(base, fonts, sizes, line, dest);
+        (canvas, used)
+    }
+    pub fn render_tracked(
+        &self,
+        base: &Env,
+        fonts: &mut Registry,
+        sizes: &[[u32; 2]],
+        line: &str,
+        dest: &str,
+    ) -> (Vec<RgbaImage>, Vec<String>, HashSet<String>) {
         if sizes.is_empty() || !self.displays {
             return Default::default();
         }
@@ -228,6 +239,7 @@ impl Program {
             values.insert(k.into(), v);
         }
         let mut vm = Vm::new(self, &values, Some(fonts), sizes, line, dest, 13_000_000);
+        vm.track = true;
         for (k, v) in [
             ("setlineto", line),
             ("matrix_nr", line),
@@ -261,6 +273,7 @@ impl Program {
             values.insert("c2_elektronik".into(), 1.);
         }
         for i in 0..320 {
+            vm.track = i <= 4;
             vm.mem.extend(values.clone());
             vm.n.clear();
             vm.s.clear();
@@ -295,7 +308,7 @@ impl Program {
                 break;
             }
         }
-        (vm.canvas, vm.used)
+        (vm.canvas, vm.used, vm.live_reads)
     }
 }
 struct Vm<'a> {

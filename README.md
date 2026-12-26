@@ -8,9 +8,13 @@
 
 ## English
 
-A standalone Windows 3D Setvar configurator for OMSI 2 vehicles, built for [openOMSI](https://github.com/openOMSI-org/openOMSI) without modifying any openOMSI binaries or original `.cti` repaint files.
+A standalone Windows 3D Setvar configurator for OMSI 2 vehicles, with optional integration for [openOMSI](https://github.com/openOMSI-org/openOMSI) without modifying any openOMSI binaries or original `.cti` repaint files.
 
 Built with Rust, Tauri v2 (WebView2), and Three.js. Frontend assets are bundled into a single executable and work offline without Python or Node.js.
+
+### Changes in 2.1.1
+
+Corrects SD202 body depth, repeated registration decals and ANNAX previews. Improved camera framing for the C2 front and doors and O550 rooftop equipment. Option thumbnails use local geometry and repaint textures.
 
 ### Features
 
@@ -58,7 +62,7 @@ Built with Rust, Tauri v2 (WebView2), and Three.js. Frontend assets are bundled 
 
 Created automatically on first run at `%USERPROFILE%\.openomsi\setvar-dictionary.json` (never overwritten if it already exists). Edits reload automatically on save.
 
-You can edit entries inside the app (**Edit Description** on any variable), open the file directly via **Presets → Open Dictionary File**, or click **Export Current Bus Variables** to append untranslated active variables for the loaded vehicle. Community-maintained dictionaries can be downloaded or submitted via [openOMSI-Setvar-Dictionaries](https://github.com/aolie454-png/openOMSI-Setvar-Dictionaries).
+You can edit entries inside the app (**Edit Description** on any variable), open the file directly via **Presets → Open Dictionary File**, or click **Export Current Bus Variables** to append untranslated active variables for the loaded vehicle. Community-maintained dictionaries can be downloaded or submitted via [Setvar-Dictionaries](https://github.com/aolie454-png/Setvar-Dictionaries).
 
 Lookup order (later overrides earlier): `global` → `vehicles.<VehicleFolder>` → `vehicles.<Vehicles/Pack/Model.bus>`.
 
@@ -135,6 +139,10 @@ The compiled executable is placed at `target\release\setvar-studio.exe`. Ignored
 
 基于 Rust + Tauri v2 (WebView2) + Three.js 构建，静态资源全部内置于单个 `.exe`，离线运行，无需 Python 或 Node.js。
 
+### 2.1.1 更新
+
+修复原版 MAN SD202 车身遮挡、车尾牌照和车号重复问题，补充 ANNAX 线路与目的地预览。改进 C2 前眉、中门及 O550 车顶设备的自动聚焦。缩略图使用本机模型和涂装实时渲染，按需生成并缓存在内存中。
+
 ### 主要功能
 
 - **实时 3D 车辆预览**：直接解析 `.bus` / `.ovh`、`Model/*.cfg`、`.o3d`（v1–v7）、`.cti`、`.osc` 脚本及 `.oft` 点阵字库；支持铰接车自动拼接、按原车脚本绘制电显、客门开关动画、车灯与昼夜切换。
@@ -184,7 +192,7 @@ The compiled executable is placed at `target\release\setvar-studio.exe`. Ignored
 操作入口：
 - 选中任意变量后点 **编辑说明**，可直接修改名称、说明、分类、外观/内饰并保存。
 - 点击 **预设 → 打开词典文件** 可直接用文本编辑器批量编辑；点击 **导出本车变量到词典** 可把当前车辆尚未收录的活动变量一键追加到词典模板中。
-- 社区共享词典的下载与投稿见 [openOMSI-Setvar-Dictionaries](https://github.com/aolie454-png/openOMSI-Setvar-Dictionaries)。
+- 社区共享词典的下载与投稿见 [Setvar-Dictionaries](https://github.com/aolie454-png/Setvar-Dictionaries)。
 
 匹配优先级（后者覆盖前者）：`global`（全局通用）→ `vehicles.<车辆文件夹名>` → `vehicles.<具体 .bus 路径>`。
 

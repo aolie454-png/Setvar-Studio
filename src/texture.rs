@@ -153,6 +153,27 @@ pub fn material(mut img: RgbaImage, trans: Option<RgbaImage>, opaque: bool) -> R
     }
     img
 }
+/// Opaque stock text BMPs carry a white matte instead of a transparency channel.
+/// Only strip it from clamped text overlays. Preserve genuine alpha masks.
+pub fn remove_text_background(img: &mut RgbaImage) {
+    if img.pixels().any(|p| p[3] < 255)
+        || !img
+            .pixels()
+            .next()
+            .is_some_and(|p| p[0].min(p[1]).min(p[2]) >= 248)
+    {
+        return;
+    }
+    for p in img.pixels_mut() {
+        let white = p[0].min(p[1]).min(p[2]);
+        p[3] = 255 - white;
+        if p[3] != 0 {
+            for k in 0..3 {
+                p[k] = ((p[k] - white) as u16 * 255 / p[3] as u16) as u8;
+            }
+        }
+    }
+}
 pub fn script(canvas: &RgbaImage, base: Option<RgbaImage>, direct: bool) -> Option<RgbaImage> {
     let has_alpha = canvas.pixels().any(|p| p[3] > 0);
     if !has_alpha && !canvas.pixels().any(|p| p[0] | p[1] | p[2] > 0) {

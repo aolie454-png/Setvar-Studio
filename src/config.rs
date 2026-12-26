@@ -160,12 +160,21 @@ pub struct Part {
     pub program: Program,
     pub lookup: Lookup,
     pub sizes: Vec<[u32; 2]>,
+    pub text_displays: Vec<Option<TextDisplay>>,
+}
+pub struct TextDisplay {
+    pub destination: bool,
+    pub font: String,
+    pub size: [u32; 2],
+    pub color: [u8; 4],
 }
 #[derive(Default, Clone)]
 pub struct Hint {
     pub alpha: i32,
     pub two_sided: bool,
     pub no_z: bool,
+    pub clamp: bool,
+    pub text: Option<usize>,
     pub trans: String,
     pub scale: String,
     pub script: Option<usize>,
@@ -230,6 +239,19 @@ fn sliding_axis_after_distance() {
     assert_eq!(m.amount, -0.6);
     assert_eq!(m.variable, "door2_positiony");
 }
+#[derive(Clone, Debug)]
+pub struct CompactTri {
+    pub center: Point,
+    pub lo: Point,
+    pub hi: Point,
+    pub normal: Point,
+    pub area: f32,
+    pub mat_hash: u64,
+    pub exact_hash: u64,
+    pub ext: bool,
+    pub scale: String,
+    pub script: bool,
+}
 #[derive(Default)]
 pub struct Mesh {
     pub path: PathBuf,
@@ -250,6 +272,9 @@ pub struct Mesh {
     pub area: f32,
     pub ext_shell_area: f32,
     pub int_face_area: f32,
+    pub tris: Vec<CompactTri>,
+    pub sub_scales: Vec<String>,
+    pub has_opaque_sub: bool,
 }
 impl Mesh {
     pub fn shown(&self, env: &Env) -> bool {
@@ -307,6 +332,30 @@ pub fn load(
             }
             "[ctctexture]" => {
                 part.lookup.ctc.insert(basename(y), x.to_lowercase());
+            }
+            // Text textures have their own index space. Keep non-display slots
+            // (number plates, IBIS, etc.) so useTextTexture indices stay valid.
+            "[texttexture]" | "[texttexture_enh]" => {
+                let name = x.to_ascii_lowercase();
+                let display = if matches!(name.as_str(), "matrix_nr" | "matrix_terminus") {
+                    let size = [
+                        (val(3) as u32).clamp(1, 4096),
+                        (val(4) as u32).clamp(1, 4096),
+                    ];
+                    pixels += size[0] as u64 * size[1] as u64;
+                    if pixels > 32_000_000 {
+                        return Err("脚本画布超出容量".into());
+                    }
+                    Some(TextDisplay {
+                        destination: name == "matrix_terminus",
+                        font: y.to_string(),
+                        size,
+                        color: [val(6) as u8, val(7) as u8, val(8) as u8, 0],
+                    })
+                } else {
+                    None
+                };
+                part.text_displays.push(display);
             }
             "[scripttexture]" => {
                 let size = [
@@ -427,6 +476,8 @@ pub fn load(
                             }
                             "[matl_nocull]" | "[matl_twosided]" => h.two_sided = true,
                             "[matl_nozwrite]" => h.no_z = true,
+                            "[matl_texadress_clamp]" | "[matl_texaddress_clamp]" => h.clamp = true,
+                            "[usetexttexture]" => h.text = Some(val(1) as usize),
                             "[alphascale]" => {
                                 // [alphascale] right after [matl_envmap] (e.g. Envir_Brightness) scales
                                 // reflection intensity, NOT mesh opacity.
@@ -451,7 +502,23 @@ pub fn load(
                             "[matl_transmap]" if x.to_lowercase().starts_with("\\s:") => {
                                 h.script = Some(num(&x[3..]) as usize)
                             }
-                            "[matl_transmap]" if !x.is_empty() && !x.starts_with('[') => {
+                            // Stock MAN bodies leave this argument blank or put a divider
+                            // directly below it. A bogus mask disables depth writes on the hull.
+                            "[matl_transmap]"
+                                if !x.is_empty()
+                                    && !x.starts_with('[')
+                                    && (matches!(
+                                        x.rsplit_once('.')
+                                            .map(|(_, ext)| ext.to_ascii_lowercase())
+                                            .as_deref(),
+                                        Some("dds" | "tga" | "bmp" | "png" | "jpg" | "jpeg")
+                                    ) || (x.chars().any(char::is_alphanumeric)
+                                        && part
+                                            .lookup
+                                            .roots
+                                            .iter()
+                                            .any(|dir| texture::find(dir, x).is_some()))) =>
+                            {
                                 h.trans = x.into()
                             }
                             "[usescripttexture]" => {
@@ -490,6 +557,14 @@ pub fn load(
         .into_iter()
         .filter(|m| !m.shadow && m.vp != 4 && m.lod.is_none_or(|l| l == max_lod))
     {
+        for hint in m.hints.values_mut() {
+            if let Some(i) = hint.text
+                && part.text_displays.get(i).is_some_and(Option::is_some)
+            {
+                hint.script = Some(part.sizes.len() + i);
+                hint.direct = true;
+            }
+        }
         m.motions.retain(|a| {
             has(&a.variable, "door|tuer|tür")
                 && a.variable.chars().any(|c| c.is_ascii_digit())

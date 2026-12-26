@@ -1,12 +1,12 @@
 {
   "productName": "Setvar Studio",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "identifier": "studio.setvar.desktop",
   "build": {"frontendDist": "ui"},
   "app": {
     "withGlobalTauri": true,
     "windows": [
-      {"label":"main","title":"Setvar Studio 2.1 · 车辆配置器","width":1480,"height":900,"minWidth":1080,"minHeight":660,"visible":false,"center":true,"backgroundColor":"#14171b"}
+      {"label":"main","title":"Setvar Studio 2.1.1 · 车辆配置器","width":1480,"height":900,"minWidth":1080,"minHeight":660,"visible":false,"center":true,"backgroundColor":"#14171b"}
     ],
     "security": {"csp":"default-src 'self' ipc: http://ipc.localhost; connect-src 'self' ipc: http://ipc.localhost http://omsi.localhost; img-src 'self' blob: data: http://omsi.localhost; style-src 'self' 'unsafe-inline'"}
   },

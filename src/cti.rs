@@ -68,7 +68,7 @@ pub fn category(v: &Variable) -> u8 {
         }
         if has(
             &k,
-            "engine|motor|_hp|power|euro|emission|exhaust|turbo|torque|rpm|sound_eng|引擎",
+            "engine|motor|_hp|power|euro[ _-]?[1-6]|euro[1-6]|emission|exhaust|turbo|torque|rpm|sound_eng|引擎",
         ) {
             return 0;
         }

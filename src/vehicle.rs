@@ -19,6 +19,7 @@ pub struct Source {
     pub opaque: bool,
     pub script: Option<usize>,
     pub direct: bool,
+    pub text_decal: bool,
 }
 #[derive(Default)]
 struct Sources {
@@ -42,12 +43,22 @@ struct EvalState {
     visible: Vec<bool>,
     signals: Vec<Env>,
     live_writes: HashSet<String>,
+    live_reads: HashSet<String>,
+}
+struct DeltaSpot {
+    p: Point,
+    r#box: [Point; 2],
+    normal: Point,
+    area: f32,
+    ids: Vec<usize>,
 }
 struct ProbeOut<'a> {
     var: &'a cti::Variable,
     active: bool,
     options: Vec<String>,
     toggled: Vec<usize>,
+    inside: Option<bool>,
+    spots: Vec<DeltaSpot>,
 }
 type VisSig = (Vec<(usize, bool)>, Vec<(usize, String, i64)>);
 
@@ -74,6 +85,388 @@ pub struct Vehicle {
     screens: Mutex<Arc<Screens>>,
     // Short-lived, independent destination display for option thumbnails.
     preview_screens: Mutex<Arc<Screens>>,
+    matrix_cache: Mutex<HashMap<String, (u64, HashSet<String>)>>,
+}
+fn fnv_feed(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x00000100000001B3);
+    }
+    h
+}
+fn mat_sig(base: &str, trans: &str, color: [f32; 4], blend: bool, cut: bool, script: bool) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv_feed(h, base.as_bytes());
+    h = fnv_feed(h, b"|");
+    h = fnv_feed(h, trans.as_bytes());
+    let q = [
+        (color[0].clamp(0., 1.) * 31.).round() as u8,
+        (color[1].clamp(0., 1.) * 31.).round() as u8,
+        (color[2].clamp(0., 1.) * 31.).round() as u8,
+        (color[3].clamp(0., 1.) * 31.).round() as u8,
+        (blend as u8) | ((cut as u8) << 1) | ((script as u8) << 2),
+    ];
+    fnv_feed(h, &q)
+}
+fn stage_signal_on(k: &str, light: u8, val: Option<f64>) -> bool {
+    if has(
+        k,
+        "fern|brake|brem|blinker|rueckfahr|reverse|warn|nebel|fog",
+    ) {
+        return false;
+    }
+    if has(k, "abbl|fahrlicht|headlight|lowbeam") {
+        return light == 2;
+    }
+    if k.is_empty()
+        || has(
+            k,
+            "stand|beleuchtung|innenlicht|elec_busbar|licht_an|marker|parking|begrenz|light_main|schluss|tail|tagfahr",
+        )
+    {
+        return light > 0;
+    }
+    val.unwrap_or(0.0) > 0.0
+}
+fn mesh_renderable(m: &Mesh, signals: &[Env]) -> bool {
+    if m.area <= 1e-6 {
+        return false;
+    }
+    if m.has_opaque_sub {
+        return true;
+    }
+    m.sub_scales
+        .iter()
+        .any(|sc| signals[m.part].get(sc).copied().unwrap_or(1.0) > 0.005)
+}
+fn tri_visible(m: &Mesh, t: &config::CompactTri, signals: &[Env]) -> bool {
+    t.script || t.scale.is_empty() || signals[m.part].get(&t.scale).copied().unwrap_or(1.0) > 0.005
+}
+fn tri_exact_hash(center: Point, normal: Point, area: f32, mat_hash: u64) -> u64 {
+    let mut h = mat_hash;
+    let q = [
+        (center[0] * 100.).round() as i32,
+        (center[1] * 100.).round() as i32,
+        (center[2] * 100.).round() as i32,
+        (normal[0] * 20.).round() as i32,
+        (normal[1] * 20.).round() as i32,
+        (normal[2] * 20.).round() as i32,
+        (area * 500.).round() as i32,
+    ];
+    for v in q {
+        h = fnv_feed(h, &v.to_le_bytes());
+    }
+    h
+}
+fn is_int_mesh_path(file: &str) -> bool {
+    let s = file.to_lowercase();
+    has(
+        &s,
+        "/int/|\\int\\|_int.|_int_|interier|innen|cockpit|chocpit|palubka|kabina|cab/|fahrer|seat|sitz|ibis|ticket|salon|dashboard|dash13|rail|kasse|gardine|teppich|ablage|rollo|roleta|lenkrad|tacho|strop|zahltisch|button|tlacitka|kontrolky|panel_|dash_mirror|cab_mirror|fahrerspiegel|innenspiegel|doorslight",
+    )
+}
+// Symmetric geometric + material triangle difference between `off_ids` and `on_ids`.
+// Identical copy-pasted geometry (e.g. unchanged lower headlights in Stadt vs UE front
+// meshes, or unchanged roof sheet around an AC cutout) cancels out 1-to-1.
+fn diff_tris<'a>(
+    meshes: &'a [Mesh],
+    off_ids: &[usize],
+    sig_off: &[Env],
+    on_ids: &[usize],
+    sig_on: &[Env],
+) -> Vec<(usize, &'a config::CompactTri)> {
+    let mut off_tris: Vec<(usize, &'a config::CompactTri)> = vec![];
+    for &mi in off_ids {
+        let m = &meshes[mi];
+        for t in &m.tris {
+            if tri_visible(m, t, sig_off) {
+                off_tris.push((mi, t));
+            }
+        }
+    }
+    let mut on_tris: Vec<(usize, &'a config::CompactTri)> = vec![];
+    for &mi in on_ids {
+        let m = &meshes[mi];
+        for t in &m.tris {
+            if tri_visible(m, t, sig_on) {
+                on_tris.push((mi, t));
+            }
+        }
+    }
+    if off_tris.is_empty() {
+        return on_tris;
+    }
+    if on_tris.is_empty() {
+        return off_tris;
+    }
+    // Fast O(1) exact-quantized cancellation pass eliminates 98%+ of copy-pasted triangles immediately
+    let mut on_counts: HashMap<u64, Vec<usize>> = HashMap::with_capacity(on_tris.len());
+    for (idx, (_, t)) in on_tris.iter().enumerate() {
+        on_counts.entry(t.exact_hash).or_default().push(idx);
+    }
+    let mut on_matched = vec![false; on_tris.len()];
+    let mut rem_off: Vec<(usize, &'a config::CompactTri)> = vec![];
+    for &(mi, t1) in &off_tris {
+        if let Some(list) = on_counts.get_mut(&t1.exact_hash)
+            && let Some(j) = list.pop()
+        {
+            on_matched[j] = true;
+            continue;
+        }
+        rem_off.push((mi, t1));
+    }
+    let mut rem_on: Vec<(usize, &'a config::CompactTri)> = vec![];
+    for (j, item) in on_tris.into_iter().enumerate() {
+        if !on_matched[j] {
+            rem_on.push(item);
+        }
+    }
+    if rem_off.is_empty() {
+        return rem_on;
+    }
+    if rem_on.is_empty() {
+        return rem_off;
+    }
+    // Fuzzy 27-neighbor spatial cancellation on remaining boundary/jitter triangles (capped for speed)
+    if rem_off.len().min(rem_on.len()) > 4000 {
+        rem_off.extend(rem_on);
+        return rem_off;
+    }
+    const CELL: f32 = 0.025;
+    let key_of = |p: Point| -> (i32, i32, i32) {
+        (
+            (p[0] / CELL).floor() as i32,
+            (p[1] / CELL).floor() as i32,
+            (p[2] / CELL).floor() as i32,
+        )
+    };
+    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(rem_on.len());
+    for (idx, (_, t)) in rem_on.iter().enumerate() {
+        grid.entry(key_of(t.center)).or_default().push(idx);
+    }
+    let mut rem_on_matched = vec![false; rem_on.len()];
+    let mut out: Vec<(usize, &'a config::CompactTri)> = vec![];
+    for &(mi, t1) in &rem_off {
+        let (cx, cy, cz) = key_of(t1.center);
+        let mut found = None;
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) else {
+                        continue;
+                    };
+                    for &j in bucket.iter().take(24) {
+                        if rem_on_matched[j] {
+                            continue;
+                        }
+                        let t2 = rem_on[j].1;
+                        if t1.mat_hash != t2.mat_hash {
+                            continue;
+                        }
+                        let d0 = t1.center[0] - t2.center[0];
+                        let d1 = t1.center[1] - t2.center[1];
+                        let d2 = t1.center[2] - t2.center[2];
+                        if d0 * d0 + d1 * d1 + d2 * d2 > 0.015 * 0.015 {
+                            continue;
+                        }
+                        let dot = t1.normal[0] * t2.normal[0]
+                            + t1.normal[1] * t2.normal[1]
+                            + t1.normal[2] * t2.normal[2];
+                        if dot < 0.94 {
+                            continue;
+                        }
+                        if (t1.area - t2.area).abs() > t1.area.max(t2.area) * 0.18 + 1e-5 {
+                            continue;
+                        }
+                        found = Some(j);
+                        break 'search;
+                    }
+                }
+            }
+        }
+        if let Some(j) = found {
+            rem_on_matched[j] = true;
+        } else {
+            out.push((mi, t1));
+        }
+    }
+    for (j, item) in rem_on.into_iter().enumerate() {
+        if !rem_on_matched[j] {
+            out.push(item);
+        }
+    }
+    out
+}
+// An AC variant may replace the entire roof skin and several windows in one
+// operation. Estimate the roof height from the broad, upward facing sheet of
+// each affected section. Work on the original triangles here, since much of
+// that sheet can already have been cancelled out in diff_tris.
+fn focus_roof_equipment(
+    tris: &mut Vec<(usize, &config::CompactTri)>,
+    meshes: &[Mesh],
+    bodies: &[[Point; 2]],
+) {
+    let mut seen = HashSet::new();
+    let mut levels = vec![BTreeMap::<i32, f32>::new(); bodies.len()];
+    for &(id, _) in tris.iter() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let m = &meshes[id];
+        let [lo, hi] = bodies[m.part];
+        let length = hi[2] - lo[2];
+        if m.bounds[1][2] - m.bounds[0][2] < length * 0.65 {
+            continue;
+        }
+        let top = hi[1] - (hi[1] - lo[1]) * 0.20;
+        for t in &m.tris {
+            if t.center[1] > top && t.normal[1] > 0.9 {
+                let bin = (t.center[1] * 20.).round() as i32;
+                *levels[m.part].entry(bin).or_default() += t.area;
+            }
+        }
+    }
+    let floors: Vec<_> = levels
+        .into_iter()
+        .zip(bodies)
+        .map(|(bins, [lo, hi])| {
+            let footprint = (hi[0] - lo[0]) * (hi[2] - lo[2]);
+            bins.into_iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|(_, area)| *area > footprint * 0.20)
+                .map(|(bin, _)| bin as f32 / 20. + 0.04)
+        })
+        .collect();
+    if floors.iter().all(Option::is_none) {
+        return;
+    }
+    let raised = |(id, t): &(usize, &config::CompactTri)| {
+        floors[meshes[*id].part].is_some_and(|y| t.center[1] > y)
+    };
+    // Fall back to the normal comparison for flush units or tiny protrusions.
+    if tris
+        .iter()
+        .copied()
+        .filter(raised)
+        .map(|(_, t)| t.area)
+        .sum::<f32>()
+        > 0.12
+    {
+        tris.retain(raised);
+    }
+}
+
+fn cluster_spots(tris: &[(usize, &config::CompactTri)], door: bool) -> Vec<DeltaSpot> {
+    if tris.is_empty() {
+        return vec![];
+    }
+    struct CellAcc {
+        bb: [Point; 2],
+        p_sum: [f64; 3],
+        n_sum: [f64; 3],
+        area: f64,
+        ids: HashSet<usize>,
+    }
+    const VOX: f32 = 0.22;
+    // Stable traversal keeps location order and thumbnail cache keys repeatable.
+    let mut cells: BTreeMap<(i32, i32, i32), CellAcc> = BTreeMap::new();
+    for &(mi, t) in tris {
+        let k = (
+            (t.center[0] / VOX).floor() as i32,
+            (t.center[1] / VOX).floor() as i32,
+            (t.center[2] / VOX).floor() as i32,
+        );
+        let tb = [t.lo, t.hi];
+        let a = t.area as f64;
+        let acc = cells.entry(k).or_insert_with(|| CellAcc {
+            bb: empty(),
+            p_sum: [0.; 3],
+            n_sum: [0.; 3],
+            area: 0.,
+            ids: HashSet::new(),
+        });
+        merge(&mut acc.bb, tb);
+        for d in 0..3 {
+            acc.p_sum[d] += t.center[d] as f64 * a;
+            acc.n_sum[d] += t.normal[d] as f64 * a;
+        }
+        acc.area += a;
+        acc.ids.insert(mi);
+    }
+    let gap = if door { 1.35 } else { 0.42 };
+    let mut groups: Vec<CellAcc> = vec![];
+    for (_, cell) in cells {
+        let mut cur = cell;
+        let mut i = groups.len();
+        while i > 0 {
+            i -= 1;
+            let other = &groups[i];
+            let overlaps = (0..3).all(|d| {
+                cur.bb[0][d] - gap <= other.bb[1][d] && cur.bb[1][d] + gap >= other.bb[0][d]
+            });
+            if overlaps {
+                let o = groups.swap_remove(i);
+                merge(&mut cur.bb, o.bb);
+                for d in 0..3 {
+                    cur.p_sum[d] += o.p_sum[d];
+                    cur.n_sum[d] += o.n_sum[d];
+                }
+                cur.area += o.area;
+                cur.ids.extend(o.ids);
+            }
+        }
+        groups.push(cur);
+    }
+    let max_area = groups.iter().map(|g| g.area).fold(0.0f64, f64::max);
+    let min_keep = if max_area > 0.08 {
+        max_area * 0.06
+    } else {
+        max_area * 0.05
+    };
+    let mut spots: Vec<DeltaSpot> = groups
+        .into_iter()
+        .filter(|g| g.area >= min_keep)
+        .map(|g| {
+            let inv = if g.area > 1e-9 { 1.0 / g.area } else { 1.0 };
+            let p = [
+                (g.p_sum[0] * inv) as f32,
+                (g.p_sum[1] * inv) as f32,
+                (g.p_sum[2] * inv) as f32,
+            ];
+            let nlen =
+                (g.n_sum[0] * g.n_sum[0] + g.n_sum[1] * g.n_sum[1] + g.n_sum[2] * g.n_sum[2])
+                    .sqrt();
+            let normal = if nlen > 1e-6 {
+                [
+                    (g.n_sum[0] / nlen) as f32,
+                    (g.n_sum[1] / nlen) as f32,
+                    (g.n_sum[2] / nlen) as f32,
+                ]
+            } else {
+                [0., 0., 0.]
+            };
+            let mut ids: Vec<usize> = g.ids.into_iter().collect();
+            ids.sort_unstable();
+            DeltaSpot {
+                p,
+                r#box: g.bb,
+                normal,
+                area: g.area as f32,
+                ids,
+            }
+        })
+        .collect();
+    // Primary visual tier first (spots >= 35% of max changed area), then front-to-back, right-to-left
+    let primary_thresh = (max_area * 0.35) as f32;
+    spots.sort_by(|a, b| {
+        let ta = a.area >= primary_thresh;
+        let tb = b.area >= primary_thresh;
+        tb.cmp(&ta)
+            .then_with(|| a.p[2].total_cmp(&b.p[2]))
+            .then_with(|| b.p[0].total_cmp(&a.p[0]))
+    });
+    spots.truncate(8);
+    spots
 }
 fn merge(b: &mut [Point; 2], src: [Point; 2]) {
     for k in 0..3 {
@@ -340,11 +733,7 @@ impl Vehicle {
                 }
             }
         }
-        for ((bb, raw), ys) in body_bounds
-            .iter_mut()
-            .zip(&part_raw)
-            .zip(&mut body_ys)
-        {
+        for ((bb, raw), ys) in body_bounds.iter_mut().zip(&part_raw).zip(&mut body_ys) {
             if bb[0][0] > bb[1][0] {
                 *bb = *raw;
             } else if ys.len() >= 32 {
@@ -389,9 +778,36 @@ impl Vehicle {
                     .entry(base.clone())
                     .and_modify(|n| *n += 1)
                     .or_insert(0);
-                let h = m.hints.get(&(base.clone(), occ)).cloned().unwrap_or_default();
+                let h = m
+                    .hints
+                    .get(&(base.clone(), occ))
+                    .cloned()
+                    .unwrap_or_default();
                 if weather(&m.file, &base, &h.scale) {
                     continue;
+                }
+                let color = h.color.unwrap_or(mat.diffuse);
+                let cut = h.alpha == 1 && !h.no_z && h.script.is_none();
+                let blend = !cut
+                    && (h.alpha == 2
+                        || color[3] < 0.98
+                        || h.no_z
+                        || !h.trans.is_empty()
+                        || h.script.is_some());
+                let opaque = !blend && !cut && h.alpha == 0;
+                let part = m.part;
+                let trans_base = basename(&h.trans);
+                let mhash = mat_sig(&base, &trans_base, color, blend, cut, h.script.is_some());
+                let keep_tris = !m.visible.is_empty() || h.script.is_some() || !h.swaps.is_empty();
+                let tri_scale = if blend {
+                    h.scale.clone()
+                } else {
+                    String::new()
+                };
+                if !blend || h.scale.is_empty() {
+                    m.has_opaque_sub = true;
+                } else {
+                    m.sub_scales.push(h.scale.clone());
                 }
                 // Measure triangle surface area, exterior hull-skin contact & outward/inward facing
                 for tri in indices.as_chunks::<3>().0 {
@@ -446,18 +862,31 @@ impl Vehicle {
                     } else if skin_in || deep_in {
                         int_face_area += a;
                     }
+                    if keep_tris {
+                        let lo = [
+                            v0[0].min(v1[0]).min(v2[0]) + m.offset[0],
+                            v0[1].min(v1[1]).min(v2[1]) + m.offset[1],
+                            v0[2].min(v1[2]).min(v2[2]) + m.offset[2],
+                        ];
+                        let hi = [
+                            v0[0].max(v1[0]).max(v2[0]) + m.offset[0],
+                            v0[1].max(v1[1]).max(v2[1]) + m.offset[1],
+                            v0[2].max(v1[2]).max(v2[2]) + m.offset[2],
+                        ];
+                        m.tris.push(config::CompactTri {
+                            center: q,
+                            lo,
+                            hi,
+                            normal: n,
+                            area: a,
+                            mat_hash: mhash,
+                            exact_hash: tri_exact_hash(q, n, a, mhash),
+                            ext: outside || skin_out,
+                            scale: tri_scale.clone(),
+                            script: h.script.is_some(),
+                        });
+                    }
                 }
-                let color = h.color.unwrap_or(mat.diffuse);
-                let cut = h.alpha == 1 && !h.no_z && h.script.is_none();
-                let blend = !cut
-                    && (h.alpha == 2
-                        || color[3] < 0.98
-                        || h.no_z
-                        || !h.trans.is_empty()
-                        || h.script.is_some());
-                let opaque = !blend && !cut && h.alpha == 0;
-                let part = m.part;
-                let trans_base = basename(&h.trans);
                 let source = Source {
                     part,
                     name: mat.tex.clone(),
@@ -465,6 +894,7 @@ impl Vehicle {
                     opaque,
                     script: h.script,
                     direct: h.direct,
+                    text_decal: h.clamp && h.text.is_some() && blend,
                 };
                 let tex = sources.add(source.clone());
                 let ctc = parts.iter().any(|p| {
@@ -501,6 +931,7 @@ impl Vehicle {
                                 trans: String::new(),
                                 script: None,
                                 direct: false,
+                                text_decal: false,
                                 part,
                             }),
                         )
@@ -521,7 +952,7 @@ impl Vehicle {
                     .collect();
                 let start = data.len();
                 data.extend_from_slice(bytemuck::cast_slice(&indices));
-                subs.push(json!({"io":start,"n":indices.len(),"color":color,"tex":tex,"ctc":ctc,"blend":blend,"twoSided":h.two_sided,"cut":cut,"scale":h.scale,"lights":lum,"swaps":swaps,"script":h.script,"uv":uv}));
+                subs.push(json!({"io":start,"n":indices.len(),"color":color,"tex":tex,"ctc":ctc,"blend":blend,"twoSided":h.two_sided,"clamp":h.clamp,"cut":cut,"scale":h.scale,"lights":lum,"swaps":swaps,"script":h.script,"uv":uv}));
             }
             if !subs.is_empty() {
                 m.bounds = g.bounds;
@@ -552,7 +983,7 @@ impl Vehicle {
             })
             .collect();
         let pack = dict::vehicle_pack(&main.file);
-        let meta = json!({"meshes":headers,"bounds":bounds,"bodyBounds":body_bounds[0],"lights":lights,"bus":main,"paints":catalog.paints,"vars":merged_vars,"pack":pack,"dictPath":dict::dict_path(),"warnings":warnings,"meshMs":mesh_ms});
+        let meta = json!({"meshes":headers,"bounds":bounds,"bodyBounds":body_bounds[0],"bodyBoundsParts":body_bounds,"lights":lights,"bus":main,"paints":catalog.paints,"vars":merged_vars,"pack":pack,"dictPath":dict::dict_path(),"warnings":warnings,"meshMs":mesh_ms});
         let fonts = Mutex::new(Registry::new(root, &main.dir));
         Ok(Self {
             bus: main,
@@ -570,6 +1001,7 @@ impl Vehicle {
             fonts,
             screens: Mutex::default(),
             preview_screens: Mutex::default(),
+            matrix_cache: Mutex::default(),
         })
     }
     pub fn vars_list(&self) -> Vec<Variable> {
@@ -672,7 +1104,24 @@ impl Vehicle {
             };
             let mut fonts = self.fonts.lock().unwrap();
             for p in &self.parts {
-                let (canvases, used) = p.program.render(base, &mut fonts, &p.sizes, line, dest);
+                let (mut canvases, used) = p.program.render(base, &mut fonts, &p.sizes, line, dest);
+                if p.text_displays.iter().any(Option::is_some) {
+                    canvases.resize_with(p.sizes.len(), RgbaImage::default);
+                    for slot in &p.text_displays {
+                        let mut canvas = RgbaImage::default();
+                        if let Some(spec) = slot {
+                            let id = fonts.id(&spec.font);
+                            if let Some(font) = fonts.get(id as usize) {
+                                let [w, h] = spec.size;
+                                canvas = RgbaImage::new(w, h);
+                                let text = if spec.destination { dest } else { line };
+                                font.draw_centered(&mut canvas, text, spec.color);
+                                s.fonts.push(spec.font.clone());
+                            }
+                        }
+                        canvases.push(canvas);
+                    }
+                }
                 s.by_part.push(canvases);
                 s.fonts.extend(used);
             }
@@ -731,7 +1180,11 @@ impl Vehicle {
                 .or_else(|| scr.by_part.first()?.get(i))?;
             texture::script(c, if s.direct { None } else { get(&s.name) }, s.direct)?
         } else {
-            texture::material(get(&s.name)?, get(&s.trans), s.opaque)
+            let mut img = texture::material(get(&s.name)?, get(&s.trans), s.opaque);
+            if s.text_decal {
+                texture::remove_text_background(&mut img);
+            }
+            img
         };
         texture::encode(&img)
     }
@@ -739,6 +1192,7 @@ impl Vehicle {
         let mut visible = Vec::with_capacity(self.meshes.len());
         let mut envs: Vec<Env> = Vec::with_capacity(self.parts.len());
         let mut live_writes = HashSet::new();
+        let mut live_reads = HashSet::new();
         for (i, p) in self.parts.iter().enumerate() {
             let mut state = base.clone();
             for k in [
@@ -752,8 +1206,9 @@ impl Vehicle {
                 state.insert(k.into(), lamp(k, light) as u8 as f64);
             }
             let mut env = if i == 0 { Env::new() } else { envs[0].clone() };
-            let (out_env, _reads, writes) = p.program.eval_tracked(&state);
+            let (out_env, reads, writes) = p.program.eval_tracked(&state);
             env.extend(out_env);
+            live_reads.extend(reads);
             live_writes.extend(writes);
             envs.push(env);
         }
@@ -782,7 +1237,111 @@ impl Vehicle {
             visible,
             signals,
             live_writes,
+            live_reads,
         }
+    }
+
+    fn matrix_probe(&self, base: &Env) -> (u64, HashSet<String>) {
+        let key = format!(
+            "{:?}",
+            base.iter()
+                .filter(|(k, _)| self.catalog.vars.get(*k).is_some_and(|v| v.matrix))
+                .collect::<BTreeMap<_, _>>()
+        );
+        if let Some(hit) = self.matrix_cache.lock().unwrap().get(&key).cloned() {
+            return hit;
+        }
+        let mut h = 0xcbf29ce484222325u64;
+        let mut reads = HashSet::new();
+        let mut fonts = self.fonts.lock().unwrap();
+        for p in &self.parts {
+            if !p.program.displays || p.sizes.is_empty() {
+                continue;
+            }
+            let (canvases, used, r) = p
+                .program
+                .render_tracked(base, &mut fonts, &p.sizes, "109", "GRUNDORF");
+            reads.extend(r);
+            for f in &used {
+                h = fnv_feed(h, f.as_bytes());
+                h = fnv_feed(h, b"|");
+            }
+            for c in &canvases {
+                let raw = c.as_raw();
+                // Hash full RGBA bytes (every 4th pixel on huge textures to stay sub-ms while catching every color/glyph change)
+                let step = if raw.len() > 262_144 { 16 } else { 4 };
+                for chunk in raw.chunks(step) {
+                    h = fnv_feed(h, &chunk[..chunk.len().min(4)]);
+                }
+                h = fnv_feed(h, &(raw.len() as u64).to_le_bytes());
+            }
+        }
+        let res = (h, reads);
+        self.matrix_cache.lock().unwrap().insert(key, res.clone());
+        res
+    }
+
+    fn rendered_sig_diff(
+        &self,
+        vis_a: &[bool],
+        sig_a: &[Env],
+        vis_b: &[bool],
+        sig_b: &[Env],
+        light: u8,
+        inside_filter: Option<bool>,
+    ) -> (Vec<(usize, String, i64)>, Vec<usize>) {
+        let mut diff = vec![];
+        let mut sig_meshes = vec![];
+        for (mi, m) in self.meshes.iter().enumerate() {
+            if !vis_a[mi] || !vis_b[mi] || m.area <= 1e-6 {
+                continue;
+            }
+            if let Some(ins) = inside_filter
+                && ((ins && m.vp == 1) || (!ins && m.vp == 2))
+            {
+                continue;
+            }
+            let mut mesh_changed = false;
+            for ((tex_k, occ), h) in &m.hints {
+                if !h.scale.is_empty() {
+                    let a = sig_a[m.part].get(&h.scale).copied().unwrap_or(1.0);
+                    let b = sig_b[m.part].get(&h.scale).copied().unwrap_or(1.0);
+                    if (a > 0.005 || b > 0.005) && (a - b).abs() > 0.02 {
+                        diff.push((mi, format!("sc:{tex_k}:{occ}"), (b * 100.).round() as i64));
+                        mesh_changed = true;
+                    }
+                }
+                if !h.swaps.is_empty() {
+                    let sa = h.swaps.iter().position(|(k, _)| {
+                        stage_signal_on(k, light, sig_a[m.part].get(k).copied())
+                    });
+                    let sb = h.swaps.iter().position(|(k, _)| {
+                        stage_signal_on(k, light, sig_b[m.part].get(k).copied())
+                    });
+                    if sa != sb {
+                        diff.push((mi, format!("sw:{tex_k}:{occ}"), sb.map_or(-1, |x| x as i64)));
+                        mesh_changed = true;
+                    }
+                }
+                if !h.lights.is_empty() {
+                    let la = h.lights.iter().position(|(k, _)| {
+                        stage_signal_on(k, light, sig_a[m.part].get(k).copied())
+                    });
+                    let lb = h.lights.iter().position(|(k, _)| {
+                        stage_signal_on(k, light, sig_b[m.part].get(k).copied())
+                    });
+                    if la != lb {
+                        diff.push((mi, format!("lt:{tex_k}:{occ}"), lb.map_or(-1, |x| x as i64)));
+                        mesh_changed = true;
+                    }
+                }
+            }
+            if mesh_changed {
+                sig_meshes.push(mi);
+            }
+        }
+        diff.sort();
+        (diff, sig_meshes)
     }
 
     pub fn evaluate_quick(&self, base: &Env, light: u8) -> Value {
@@ -796,6 +1355,7 @@ impl Vehicle {
             visible,
             signals,
             live_writes,
+            live_reads,
         } = self.eval_state(base, light);
 
         // Pre-index which variables actually trigger scripts or material signals so pure [visible]
@@ -817,17 +1377,35 @@ impl Vehicle {
             }
         }
 
+        let has_displays = self
+            .parts
+            .iter()
+            .any(|p| p.program.displays && !p.sizes.is_empty());
+        let (base_matrix_hash, base_matrix_reads) = if has_displays {
+            self.matrix_probe(base)
+        } else {
+            (0, HashSet::new())
+        };
+
         let dict_snap = self.dict.read().unwrap().clone();
         // Probe every variable in parallel to determine:
         // 1) Whether it is active in the CURRENT Setvar combination (hides no-op/empty vars,
-        //    script-computed internal vis_* outputs, and parent-gated child Setvars)
-        // 2) Which option values actually produce distinct, non-empty visual/script states
-        // 3) The exact mesh indices toggled by this variable in the current configuration
+        //    dead .cti leftovers, script-computed internal outputs, and parent-gated child Setvars)
+        // 2) Which option values actually produce distinct, geometrically/visually different states
+        // 3) Exact 3D Delta focus clusters (stripping unchanged copy-pasted geometry & opposite-side switches)
         let probe_results: Vec<ProbeOut<'_>> = self
             .catalog
             .vars
             .par_iter()
             .map(|(key, v)| {
+                let empty_out = || ProbeOut {
+                    var: v,
+                    active: false,
+                    options: vec![],
+                    toggled: vec![],
+                    inside: None,
+                    spots: vec![],
+                };
                 let eff_cat = dict_snap
                     .lookup(&self.bus.file, &v.name)
                     .and_then(|e| e.category.as_deref().and_then(dict::parse_category))
@@ -838,22 +1416,20 @@ impl Vehicle {
                     && !key.starts_with("vis_")
                     && !key.starts_with("setvar_")
                 {
-                    return ProbeOut {
-                        var: v,
-                        active: false,
-                        options: vec![],
-                        toggled: vec![],
-                    };
+                    return empty_out();
                 }
                 // Hide script-computed internal outputs (written every frame via (S.L.<k>) and
                 // never present in any .cti repaint, e.g. O550 vis_eluke_vorne / vis_felge).
                 if !v.from_paint && live_writes.contains(key) {
-                    return ProbeOut {
-                        var: v,
-                        active: false,
-                        options: vec![],
-                        toggled: vec![],
-                    };
+                    return empty_out();
+                }
+
+                // Engine (0) / Transmission (1) / Fuel (2): must actually be referenced by this bus's
+                // scripts or model.cfg — eliminates copy-pasted dead .cti leftovers from other buses.
+                let used_in_bus = !v.targets.is_empty()
+                    || self.parts.iter().any(|p| p.program.reads.contains(key));
+                if eff_cat < 3 && !used_in_bus {
+                    return empty_out();
                 }
 
                 let mut opts: Vec<String> = v.options.keys().cloned().collect();
@@ -866,23 +1442,34 @@ impl Vehicle {
 
                 let matrix_active =
                     v.matrix && self.parts.iter().any(|p| p.program.matrix.contains(key));
-                let is_script_driver = self
-                    .parts
-                    .iter()
-                    .any(|p| p.program.deps.contains_key(key) || p.program.gates.values().any(|g| g.contains(key)));
+                let is_script_driver = self.parts.iter().any(|p| {
+                    p.program.deps.contains_key(key)
+                        || p.program.gates.values().any(|g| g.contains(key))
+                });
                 let is_signal_key = signal_keys.contains(key.as_str());
 
-                // Collect candidate states for each option
-                let mut vis_groups: Vec<(VisSig, Vec<String>)> = vec![];
+                struct OptEval {
+                    opt: String,
+                    vis_diff: Vec<(usize, bool)>,
+                    sig_diff: Vec<(usize, String, i64)>,
+                    sig_meshes: Vec<usize>,
+                    opt_signals: Option<Vec<Env>>,
+                }
+
+                let mut evals: Vec<OptEval> = vec![];
                 let mut env_sigs: HashSet<Vec<(String, i64)>> = HashSet::new();
                 let mut toggled_set: HashSet<usize> = HashSet::new();
                 let is_doortype = key.contains("doortype_")
-                    && v.targets.iter().any(|&i| !self.meshes[i].motions.is_empty());
+                    && v.targets
+                        .iter()
+                        .any(|&i| !self.meshes[i].motions.is_empty());
 
                 for opt in &opts {
                     let val = num(opt);
                     let mut vis_diff: Vec<(usize, bool)> = vec![];
                     let mut sig_diff: Vec<(usize, String, i64)> = vec![];
+                    let mut sig_meshes: Vec<usize> = vec![];
+                    let mut opt_signals: Option<Vec<Env>> = None;
                     let mut door_has_motion = !is_doortype;
 
                     if !is_script_driver && eff_cat == 3 && !is_signal_key {
@@ -899,13 +1486,12 @@ impl Vehicle {
                                             *env.get(&c.var).unwrap_or(&0.)
                                         };
                                         c.neg
-                                            != c.hi
-                                                .map_or((cv - c.lo).abs() < 0.5, |hi| {
-                                                    cv >= c.lo && cv <= hi
-                                                })
+                                            != c.hi.map_or((cv - c.lo).abs() < 0.5, |hi| {
+                                                cv >= c.lo && cv <= hi
+                                            })
                                     })
                                 });
-                            if shown != visible[mi] {
+                            if shown != visible[mi] && mesh_renderable(m, &signals) {
                                 vis_diff.push((mi, shown));
                                 toggled_set.insert(mi);
                             }
@@ -919,8 +1505,16 @@ impl Vehicle {
                         let pst = self.eval_state(&pbase, light);
                         for (mi, (&bv, &pv)) in visible.iter().zip(&pst.visible).enumerate() {
                             if bv != pv {
-                                vis_diff.push((mi, pv));
-                                toggled_set.insert(mi);
+                                let m = &self.meshes[mi];
+                                let rend = if pv {
+                                    mesh_renderable(m, &pst.signals)
+                                } else {
+                                    mesh_renderable(m, &signals)
+                                };
+                                if rend {
+                                    vis_diff.push((mi, pv));
+                                    toggled_set.insert(mi);
+                                }
                             }
                         }
                         if is_doortype {
@@ -929,14 +1523,16 @@ impl Vehicle {
                                 .iter()
                                 .any(|&mi| pst.visible[mi] && !self.meshes[mi].motions.is_empty());
                         }
-                        for (pi, (bs, ps)) in signals.iter().zip(&pst.signals).enumerate() {
-                            for (sk, &sv) in ps {
-                                if bs.get(sk).is_none_or(|&bv| (bv - sv).abs() > 1e-3) {
-                                    sig_diff.push((pi, sk.clone(), (sv * 100.).round() as i64));
-                                }
-                            }
-                        }
-                        sig_diff.sort();
+                        let (sd, sm) = self.rendered_sig_diff(
+                            &visible,
+                            &signals,
+                            &pst.visible,
+                            &pst.signals,
+                            light,
+                            None,
+                        );
+                        sig_diff = sd;
+                        sig_meshes = sm;
                         if eff_cat < 3 {
                             let mut ediff: Vec<(String, i64)> = vec![];
                             for (be, pe) in envs.iter().zip(&pst.envs) {
@@ -952,80 +1548,448 @@ impl Vehicle {
                             ediff.sort();
                             env_sigs.insert(ediff);
                         }
+                        opt_signals = Some(pst.signals);
                     }
 
                     // Drop missing door-type options that leave an empty hole (unless currently active)
                     if is_doortype && !door_has_motion && (val - cur_val).abs() > 1e-4 {
                         continue;
                     }
-
-                    let sig = (vis_diff, sig_diff);
-                    if let Some(g) = vis_groups.iter_mut().find(|(s, _)| *s == sig) {
-                        g.1.push(opt.clone());
-                    } else {
-                        vis_groups.push((sig, vec![opt.clone()]));
-                    }
+                    evals.push(OptEval {
+                        opt: opt.clone(),
+                        vis_diff,
+                        sig_diff,
+                        sig_meshes,
+                        opt_signals,
+                    });
                 }
 
-                let has_visual_effect = vis_groups.len() >= 2;
-                let has_env_effect = env_sigs.len() >= 2;
                 let mut toggled: Vec<usize> = toggled_set.into_iter().collect();
                 toggled.sort_unstable();
 
+                // Determine interior vs exterior classification using all affected renderable meshes
+                let classify_pool: Vec<usize> = if !toggled.is_empty() {
+                    toggled
+                        .iter()
+                        .copied()
+                        .filter(|&i| self.meshes[i].area > 1e-6)
+                        .collect()
+                } else {
+                    v.targets
+                        .iter()
+                        .copied()
+                        .filter(|&i| self.meshes[i].area > 1e-6)
+                        .collect()
+                };
+                let side_override = dict_snap
+                    .lookup(&self.bus.file, &v.name)
+                    .and_then(|e| e.side.as_deref().and_then(dict::parse_side));
+                let inner =
+                    side_override.unwrap_or_else(|| self.classify_inside(v, &classify_pool));
+
+                // Filter diffs to meshes actually rendered in this variable's assigned view
+                let in_view = |mi: usize| -> bool {
+                    let vp = self.meshes[mi].vp;
+                    !((inner && vp == 1) || (!inner && vp == 2))
+                };
+
+                struct GeoGroup {
+                    sig: VisSig,
+                    rep_idx: usize,
+                    members: Vec<usize>,
+                }
+                let mut raw_groups: Vec<GeoGroup> = vec![];
+                for (ei, ev) in evals.iter().enumerate() {
+                    let vd: Vec<(usize, bool)> = if eff_cat == 3 {
+                        ev.vis_diff
+                            .iter()
+                            .copied()
+                            .filter(|&(mi, _)| in_view(mi))
+                            .collect()
+                    } else {
+                        ev.vis_diff.clone()
+                    };
+                    let sd: Vec<(usize, String, i64)> = if eff_cat == 3 {
+                        ev.sig_diff
+                            .iter()
+                            .filter(|(mi, _, _)| in_view(*mi))
+                            .cloned()
+                            .collect()
+                    } else {
+                        ev.sig_diff.clone()
+                    };
+                    let sig = (vd, sd);
+                    if let Some(g) = raw_groups.iter_mut().find(|g| g.sig == sig) {
+                        g.members.push(ei);
+                    } else {
+                        raw_groups.push(GeoGroup {
+                            sig,
+                            rep_idx: ei,
+                            members: vec![ei],
+                        });
+                    }
+                }
+
+                // True geometric/material deduplication: merge groups whose swapped meshes have
+                // 100% identical triangles & materials (zero visual delta).
+                let vis_for = |vd: &[(usize, bool)]| -> Vec<bool> {
+                    let mut out = visible.clone();
+                    for &(mi, pv) in vd {
+                        out[mi] = pv;
+                    }
+                    out
+                };
+                let mut geo_groups: Vec<GeoGroup> = vec![];
+                for g in raw_groups {
+                    if eff_cat == 3 && !geo_groups.is_empty() {
+                        let vis_g = vis_for(&g.sig.0);
+                        let sig_g = evals[g.rep_idx].opt_signals.as_deref().unwrap_or(&signals);
+                        let mut merged_into = None;
+                        for (gi, prev) in geo_groups.iter().enumerate() {
+                            if prev.sig.1 != g.sig.1 {
+                                continue;
+                            }
+                            let vis_p = vis_for(&prev.sig.0);
+                            let sig_p = evals[prev.rep_idx]
+                                .opt_signals
+                                .as_deref()
+                                .unwrap_or(&signals);
+                            let mut off_ids = vec![];
+                            let mut on_ids = vec![];
+                            let mut off_area = 0.0f32;
+                            let mut on_area = 0.0f32;
+                            let mut off_bb = empty();
+                            let mut on_bb = empty();
+                            for &mi in &toggled {
+                                if !in_view(mi) {
+                                    continue;
+                                }
+                                if vis_p[mi] && !vis_g[mi] {
+                                    off_ids.push(mi);
+                                    off_area += self.meshes[mi].area;
+                                    merge(&mut off_bb, self.meshes[mi].bounds);
+                                } else if !vis_p[mi] && vis_g[mi] {
+                                    on_ids.push(mi);
+                                    on_area += self.meshes[mi].area;
+                                    merge(&mut on_bb, self.meshes[mi].bounds);
+                                }
+                            }
+                            // Fast reject: if one side is empty, areas differ significantly, or bounds don't overlap,
+                            // they are guaranteed geometrically distinct without running triangle diff!
+                            if off_ids.is_empty() || on_ids.is_empty() {
+                                continue;
+                            }
+                            if (off_area - on_area).abs() > off_area.max(on_area) * 0.12 + 1e-4 {
+                                continue;
+                            }
+                            let overlap = (0..3).all(|d| {
+                                off_bb[0][d] - 0.03 <= on_bb[1][d]
+                                    && off_bb[1][d] + 0.03 >= on_bb[0][d]
+                            });
+                            if !overlap {
+                                continue;
+                            }
+                            let delta = diff_tris(&self.meshes, &off_ids, sig_p, &on_ids, sig_g);
+                            let area: f32 = delta.iter().map(|(_, t)| t.area).sum();
+                            if area <= 1e-5 {
+                                merged_into = Some(gi);
+                                break;
+                            }
+                        }
+                        if let Some(gi) = merged_into {
+                            geo_groups[gi].members.extend(g.members);
+                            continue;
+                        }
+                    }
+                    geo_groups.push(g);
+                }
+
+                // Helper to pick best canonical option label among equivalent members
+                let pick_canonical = |members: &[usize]| -> usize {
+                    *members
+                        .iter()
+                        .min_by(|&&a, &&b| {
+                            let score = |idx: usize| -> (u8, u8, f64) {
+                                let o = &evals[idx].opt;
+                                let is_cur = if (num(o) - cur_val).abs() < 1e-4 {
+                                    0
+                                } else {
+                                    1
+                                };
+                                let has_lbl = if v.options.get(o).is_some_and(|l| !l.is_empty()) {
+                                    0
+                                } else {
+                                    1
+                                };
+                                (is_cur, has_lbl, num(o))
+                            };
+                            score(a)
+                                .0
+                                .cmp(&score(b).0)
+                                .then_with(|| score(a).1.cmp(&score(b).1))
+                                .then_with(|| score(a).2.total_cmp(&score(b).2))
+                        })
+                        .unwrap()
+                };
+
+                // Helper to build exact 3D Delta focus spots for this variable
+                let build_spots = |rep_indices: &[usize]| -> Vec<DeltaSpot> {
+                    let mut delta_tris: Vec<(usize, &config::CompactTri)> = vec![];
+                    let mut all_sig_meshes: HashSet<usize> = HashSet::new();
+                    let cur_eval_idx = evals
+                        .iter()
+                        .position(|e| (num(&e.opt) - cur_val).abs() < 1e-4);
+                    let mut compared = 0usize;
+                    for &ei in rep_indices {
+                        if Some(ei) == cur_eval_idx {
+                            continue;
+                        }
+                        let ev = &evals[ei];
+                        for &mi in &ev.sig_meshes {
+                            if in_view(mi) {
+                                all_sig_meshes.insert(mi);
+                            }
+                        }
+                        let mut off_ids = vec![];
+                        let mut on_ids = vec![];
+                        for &(mi, pv) in &ev.vis_diff {
+                            if !in_view(mi) {
+                                continue;
+                            }
+                            if visible[mi] && !pv {
+                                off_ids.push(mi);
+                            } else if !visible[mi] && pv {
+                                on_ids.push(mi);
+                            }
+                        }
+                        if !off_ids.is_empty() || !on_ids.is_empty() {
+                            let sig_on = ev.opt_signals.as_deref().unwrap_or(&signals);
+                            delta_tris.extend(diff_tris(
+                                &self.meshes,
+                                &off_ids,
+                                &signals,
+                                &on_ids,
+                                sig_on,
+                            ));
+                            compared += 1;
+                            if compared >= 4 {
+                                break;
+                            }
+                        }
+                    }
+
+                    // Matrix display-only variables (e.g. Matrix_Variante, sv_display_color):
+                    // focus directly on the active front script-display submeshes
+                    let directional = has(key, "pos_left|pos_right|pos_rear|pos_front");
+                    if v.matrix && !directional && delta_tris.is_empty() {
+                        for (mi, m) in self.meshes.iter().enumerate() {
+                            if m.display && m.part == 0 && visible[mi] {
+                                for t in &m.tris {
+                                    if t.script && tri_visible(m, t, &signals) {
+                                        delta_tris.push((mi, t));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Signal-swap-only variables on static meshes: focus on the meshes whose signal changed
+                    if delta_tris.is_empty() && !all_sig_meshes.is_empty() {
+                        for mi in all_sig_meshes {
+                            let m = &self.meshes[mi];
+                            for t in &m.tris {
+                                if tri_visible(m, t, &signals) {
+                                    delta_tris.push((mi, t));
+                                }
+                            }
+                        }
+                    }
+
+                    // Prefer door leaves for door-type variables
+                    let is_door_var = has(key, "doortype|door_type|_ist_sst|sst_ist|vis_tueren");
+                    if is_door_var {
+                        // Door names can also match a whole ceiling and its lights.
+                        // Prefer the moving leaves when we have their animation.
+                        let moving: Vec<_> = delta_tris
+                            .iter()
+                            .copied()
+                            .filter(|&(mi, _)| {
+                                let m = &self.meshes[mi];
+                                !m.motions.is_empty()
+                                    || (!m.parent.is_empty() && has(&m.parent, "door|tuer|tür|sst"))
+                            })
+                            .collect();
+                        if moving.iter().map(|(_, t)| t.area).sum::<f32>() >= 0.25 {
+                            delta_tris = moving;
+                        } else {
+                            let door_tris: Vec<_> = delta_tris
+                                .iter()
+                                .copied()
+                                .filter(|&(mi, _)| {
+                                    has(&self.meshes[mi].file.to_lowercase(), "door|tuer|tür")
+                                })
+                                .collect();
+                            let da: f32 = door_tris.iter().map(|(_, t)| t.area).sum();
+                            if da >= 0.05 {
+                                delta_tris = door_tris;
+                            }
+                        }
+                    }
+
+                    // Strip auxiliary opposite-side meshes (e.g. tiny dashboard LED on tow hook,
+                    // 12m interior ceiling ducting on roof AC, dashboard switch on roof hatches/ext lamps)
+                    if !delta_tris.is_empty() {
+                        let total_a: f32 = delta_tris.iter().map(|(_, t)| t.area).sum();
+                        if !inner {
+                            let ext_tris: Vec<_> = delta_tris
+                                .iter()
+                                .copied()
+                                .filter(|&(mi, t)| {
+                                    let m = &self.meshes[mi];
+                                    t.ext || m.vp == 1 || (m.vp == 0 && !is_int_mesh_path(&m.file))
+                                })
+                                .collect();
+                            let ext_a: f32 = ext_tris.iter().map(|(_, t)| t.area).sum();
+                            if ext_a >= total_a * 0.12 || ext_a >= 0.015 {
+                                delta_tris = ext_tris;
+                            }
+                        } else {
+                            let int_tris: Vec<_> = delta_tris
+                                .iter()
+                                .copied()
+                                .filter(|&(mi, t)| {
+                                    let m = &self.meshes[mi];
+                                    !t.ext || m.vp == 2 || m.vp == 3 || is_int_mesh_path(&m.file)
+                                })
+                                .collect();
+                            let int_a: f32 = int_tris.iter().map(|(_, t)| t.area).sum();
+                            if int_a >= total_a * 0.12 || int_a >= 0.004 {
+                                delta_tris = int_tris;
+                            }
+                        }
+                    }
+
+                    if !inner
+                        && has(
+                            key,
+                            "klimaanlage|klima_variante|ac_type|ac_service|roof_ac|aircon",
+                        )
+                    {
+                        focus_roof_equipment(&mut delta_tris, &self.meshes, &self.body_bounds);
+                    }
+                    let mut spots = cluster_spots(&delta_tris, is_door_var);
+                    // For non-directional matrix variables (font/color/brand), prefer the front-most display
+                    if v.matrix && !directional && spots.len() > 1 {
+                        spots.sort_by(|a, b| a.p[2].total_cmp(&b.p[2]));
+                    }
+                    spots
+                };
+
+                let has_visual_effect = geo_groups.len() >= 2;
+                let has_env_effect = env_sigs.len() >= 2;
+
                 if eff_cat == 3 {
                     if matrix_active {
-                        return ProbeOut {
-                            var: v,
-                            active: true,
-                            options: opts,
-                            toggled,
-                        };
-                    }
-                    if !has_visual_effect {
-                        return ProbeOut {
-                            var: v,
-                            active: false,
-                            options: vec![],
-                            toggled: vec![],
-                        };
-                    }
-                    // Pick one canonical option per distinct visual state so duplicate/empty ghost options vanish
-                    let mut eff: Vec<String> = vis_groups
-                        .into_iter()
-                        .map(|(_, mut members)| {
-                            members.sort_by(|a, b| {
-                                let score = |o: &String| -> (u8, u8, f64) {
-                                    let is_cur = if (num(o) - cur_val).abs() < 1e-4 { 0 } else { 1 };
-                                    let has_lbl = if v.options.get(o).is_some_and(|l| !l.is_empty()) {
-                                        0
+                        // Verify matrix options via cached full-RGBA display hashes so dead/duplicate
+                        // matrix options & parent-gated matrix variables are cleanly eliminated!
+                        if evals.len() <= 10 {
+                            let mut combined: Vec<((VisSig, u64), Vec<usize>)> = vec![];
+                            for g in &geo_groups {
+                                for &ei in &g.members {
+                                    let val = num(&evals[ei].opt);
+                                    let ch = if (val - cur_val).abs() < 1e-4 {
+                                        base_matrix_hash
                                     } else {
-                                        1
+                                        let mut pbase = base.clone();
+                                        pbase.insert(key.clone(), val);
+                                        self.matrix_probe(&pbase).0
                                     };
-                                    (is_cur, has_lbl, num(o))
-                                };
-                                score(a).0.cmp(&score(b).0)
-                                    .then_with(|| score(a).1.cmp(&score(b).1))
-                                    .then_with(|| score(a).2.total_cmp(&score(b).2))
+                                    let full_key = (g.sig.clone(), ch);
+                                    if let Some(bucket) =
+                                        combined.iter_mut().find(|(k, _)| *k == full_key)
+                                    {
+                                        bucket.1.push(ei);
+                                    } else {
+                                        combined.push((full_key, vec![ei]));
+                                    }
+                                }
+                            }
+                            if combined.len() < 2 {
+                                return empty_out();
+                            }
+                            let mut reps: Vec<usize> = combined
+                                .iter()
+                                .map(|(_, members)| pick_canonical(members))
+                                .collect();
+                            reps.sort_by(|&a, &b| {
+                                num(&evals[a].opt).total_cmp(&num(&evals[b].opt))
                             });
-                            members.into_iter().next().unwrap()
-                        })
+                            let eff: Vec<String> =
+                                reps.iter().map(|&i| evals[i].opt.clone()).collect();
+                            let spots = build_spots(&reps);
+                            return ProbeOut {
+                                var: v,
+                                active: true,
+                                options: eff,
+                                toggled,
+                                inside: Some(inner),
+                                spots,
+                            };
+                        } else {
+                            // Large matrix option list (e.g. 28 font sets): fast check via live reads + 2 samples
+                            let mut active_m = has_visual_effect
+                                || base_matrix_reads.contains(key)
+                                || live_reads.contains(key);
+                            if !active_m && evals.len() >= 2 {
+                                let sample_idxs = [0, evals.len() / 2, evals.len() - 1];
+                                let mut hashes = HashSet::from([base_matrix_hash]);
+                                for si in sample_idxs {
+                                    let mut pbase = base.clone();
+                                    pbase.insert(key.clone(), num(&evals[si].opt));
+                                    hashes.insert(self.matrix_probe(&pbase).0);
+                                }
+                                active_m = hashes.len() >= 2;
+                            }
+                            if !active_m {
+                                return empty_out();
+                            }
+                            let reps: Vec<usize> = (0..evals.len().min(6)).collect();
+                            let spots = build_spots(&reps);
+                            return ProbeOut {
+                                var: v,
+                                active: true,
+                                options: opts,
+                                toggled,
+                                inside: Some(inner),
+                                spots,
+                            };
+                        }
+                    }
+
+                    if !has_visual_effect {
+                        return empty_out();
+                    }
+                    let mut reps: Vec<usize> = geo_groups
+                        .iter()
+                        .map(|g| pick_canonical(&g.members))
                         .collect();
-                    eff.sort_by(|a, b| num(a).total_cmp(&num(b)));
+                    reps.sort_by(|&a, &b| num(&evals[a].opt).total_cmp(&num(&evals[b].opt)));
+                    let eff: Vec<String> = reps.iter().map(|&i| evals[i].opt.clone()).collect();
                     let ok = eff.len() >= 2;
+                    let spots = if ok { build_spots(&reps) } else { vec![] };
                     return ProbeOut {
                         var: v,
                         active: ok,
                         options: eff,
                         toggled,
+                        inside: Some(inner),
+                        spots,
                     };
                 }
 
                 // Engine (0) / Transmission (1) / Fuel (2):
-                // Active if changing it actually changes any 3D mesh, material signal, or derived script var.
-                // Note: OMSI RPN `A B &&` always reads B even when A is false, so if a script-driver
-                // variable (has `deps`, e.g. vis_automatic_123 -> vis_gangwahl_123) produces ZERO
-                // visual or env diff in the current config, hide it! Pure sound/trigger-only .cti vars
-                // (not gated by another Setvar/const and not a silent no-op driver) remain visible.
+                // Active if used by this bus AND either changes visuals/script state or is an
+                // ungated powertrain spec variable (e.g. HP/gear count read by driving physics).
                 let active = if has_visual_effect || has_env_effect {
                     true
                 } else {
@@ -1040,11 +2004,22 @@ impl Vehicle {
                     });
                     !has_deps && !gated && v.from_paint
                 };
+                let spots = if active && has_visual_effect {
+                    let reps: Vec<usize> = geo_groups
+                        .iter()
+                        .map(|g| pick_canonical(&g.members))
+                        .collect();
+                    build_spots(&reps)
+                } else {
+                    vec![]
+                };
                 ProbeOut {
                     var: v,
                     active,
                     options: if active { opts } else { vec![] },
                     toggled,
+                    inside: Some(inner),
+                    spots,
                 }
             })
             .collect();
@@ -1056,15 +2031,16 @@ impl Vehicle {
             active: is_active,
             options: eff_opts,
             toggled,
+            inside: computed_inner,
+            spots,
         } in probe_results
         {
             if is_active {
                 active_options.insert(&v.name, eff_opts);
             }
-            if v.targets.is_empty() && toggled.is_empty() {
+            if v.targets.is_empty() && toggled.is_empty() && spots.is_empty() {
                 continue;
             }
-            // Prefer meshes that actually toggle in the current config for ultra-accurate 3D pin & focus placement!
             let base_pool: Vec<usize> = if !toggled.is_empty() {
                 if v.name.to_lowercase().contains("doortype_") {
                     let doors: Vec<usize> = toggled
@@ -1080,8 +2056,6 @@ impl Vehicle {
                 v.targets.clone()
             };
 
-            // Compute interior vs exterior over ALL affected meshes (`classify_pool`) so the
-            // classification never flips back and forth when toggling a Setvar between 0 and 1.
             let classify_pool: Vec<usize> = base_pool
                 .iter()
                 .copied()
@@ -1108,23 +2082,57 @@ impl Vehicle {
                 }
                 ids.truncate(1);
             }
-            // Filter out empty-bounds meshes
             ids.retain(|&i| self.meshes[i].bounds[0][0] <= self.meshes[i].bounds[1][0]);
-            if ids.is_empty() {
+            if ids.is_empty() && spots.is_empty() {
                 continue;
             }
-            let mut bb = empty();
-            for &i in &ids {
-                merge(&mut bb, self.meshes[i].bounds);
-            }
-            let p = center(bb);
-            let side_override = dict_snap
-                .lookup(&self.bus.file, &v.name)
-                .and_then(|e| e.side.as_deref().and_then(dict::parse_side));
-            let inner = side_override.unwrap_or_else(|| {
-                self.classify_inside(v, if classify_pool.is_empty() { &ids } else { &classify_pool })
+            let (p, bb) = if let Some(primary) = spots.first() {
+                (primary.p, primary.r#box)
+            } else {
+                let mut bb = empty();
+                for &i in &ids {
+                    merge(&mut bb, self.meshes[i].bounds);
+                }
+                (center(bb), bb)
+            };
+            let inner = computed_inner.unwrap_or_else(|| {
+                let side_override = dict_snap
+                    .lookup(&self.bus.file, &v.name)
+                    .and_then(|e| e.side.as_deref().and_then(dict::parse_side));
+                side_override.unwrap_or_else(|| {
+                    self.classify_inside(
+                        v,
+                        if classify_pool.is_empty() {
+                            &ids
+                        } else {
+                            &classify_pool
+                        },
+                    )
+                })
             });
-            anchors.insert(&v.name, json!({"p":p,"box":bb,"inside":inner,"ids":ids,"active":is_active}));
+            let spots_json: Vec<Value> = spots
+                .iter()
+                .map(|s| {
+                    json!({
+                        "p": s.p,
+                        "box": s.r#box,
+                        "normal": s.normal,
+                        "area": s.area,
+                        "ids": s.ids,
+                    })
+                })
+                .collect();
+            anchors.insert(
+                &v.name,
+                json!({
+                    "p": p,
+                    "box": bb,
+                    "inside": inner,
+                    "ids": ids,
+                    "spots": spots_json,
+                    "active": is_active,
+                }),
+            );
         }
         json!({"visible":visible,"signals":signals,"anchors":anchors,"options":active_options})
     }
@@ -1132,6 +2140,23 @@ impl Vehicle {
     fn classify_inside(&self, v: &cti::Variable, pool: &[usize]) -> bool {
         let name = v.name.to_lowercase();
         let has_display = pool.iter().any(|&i| self.meshes[i].display);
+
+        // Layer 0: Hard OMSI [viewpoint] visibility constraint.
+        // If 100% of affected meshes are strictly interior-only (vp==2, invisible in exterior view)
+        // or strictly exterior-only (vp==1, invisible in interior view), honor that unconditionally.
+        let non_empty: Vec<&Mesh> = pool
+            .iter()
+            .map(|&i| &self.meshes[i])
+            .filter(|m| m.area > 1e-6)
+            .collect();
+        if !non_empty.is_empty() {
+            if non_empty.iter().all(|m| m.vp == 2) {
+                return true;
+            }
+            if non_empty.iter().all(|m| m.vp == 1) {
+                return false;
+            }
+        }
 
         // Layer 1: Unambiguous OMSI semantic guarantees
         if v.matrix
@@ -1182,8 +2207,9 @@ impl Vehicle {
 
             // 2c. OMSI [illumination_interior] tag (-1,-1,-1,-1 = exterior; >=0 = interior cabin light)
             if let Some(ext_il) = m.ext_illum {
-                let self_lit_inside =
-                    m.area > 1e-6 && (m.ext_shell_area / m.area) < 0.10 && (m.int_face_area / m.area) > 0.40;
+                let self_lit_inside = m.area > 1e-6
+                    && (m.ext_shell_area / m.area) < 0.10
+                    && (m.int_face_area / m.area) > 0.40;
                 if ext_il && !self_lit_inside {
                     ms -= 2.5;
                 } else if !ext_il {

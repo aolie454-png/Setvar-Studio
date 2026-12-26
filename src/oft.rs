@@ -107,6 +107,11 @@ impl Registry {
     }
 }
 impl Font {
+    pub fn draw_centered(&self, img: &mut RgbaImage, text: &str, ink: [u8; 4]) {
+        let x = (img.width() as i32 - self.len(text)) / 2;
+        let y = (img.height() as i32 - self.height) / 2;
+        self.draw(img, (x, y), text, ink, 2, 0);
+    }
     fn glyph(&self, c: char) -> [i32; 3] {
         [c, c.to_ascii_uppercase(), c.to_ascii_lowercase(), ' ']
             .iter()

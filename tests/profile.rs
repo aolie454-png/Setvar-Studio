@@ -10,6 +10,7 @@ fn profile() {
         fs::create_dir(&dir).unwrap();
         let status = Command::new(env::current_exe().unwrap())
             .env("USERPROFILE", &dir)
+            .env_remove("SETVAR_DICT_PATH")
             .env("SETVAR_PRIVATE_PROFILE", &dir)
             .args(["--ignored", "--exact", "profile"])
             .status()
